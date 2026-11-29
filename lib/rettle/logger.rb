@@ -6,9 +6,9 @@ class Rettle
   class TaskLoggerProxy
     LEVELS = %i[debug info warn error fatal unknown].freeze
 
-    def initialize(target, type:, name:)
+    def initialize(target, type:, name:, worker_index: nil)
       @target = target
-      @prefix = "[Rettle][#{type}:#{name}]".freeze
+      @prefix = "[Rettle][#{type}:#{name}#{worker_index.nil? ? "" : "##{worker_index}"}]".freeze
     end
 
     LEVELS.each do |level|

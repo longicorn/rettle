@@ -1,4 +1,61 @@
-module Rettle
+class Rettle
   VERSION: String
-  # See the writing guide of rbs: https://github.com/ruby/rbs#guides
+  def initialize: () -> void
+  def task: (Symbol, String | Symbol, ?to: String | Symbol | Array[String | Symbol] | nil, ?workers: Integer | Symbol, ?params: Hash[untyped, untyped]) ?{ (Task) -> void } -> untyped
+  def run: (?network: Symbol, ?queue_size: Integer, ?logger: untyped, ?reporter: untyped, ?context: Hash[untyped, untyped]) -> Array[untyped]
+  def results: () -> Array[untyped]
+  def on_start: () { (Hash[Symbol, untyped]) -> void } -> Rettle
+  def on_finish: () { (Hash[Symbol, untyped]) -> void } -> Rettle
+  def on_error: () { (Hash[Symbol, untyped]) -> void } -> Rettle
+
+  class Error < StandardError
+  end
+  class UndefinedError < Error
+  end
+
+
+  class Pipeline
+    attr_reader results: Array[untyped]
+    def on_start: () { (Hash[Symbol, untyped]) -> void } -> Pipeline
+    def on_finish: () { (Hash[Symbol, untyped]) -> void } -> Pipeline
+    def on_error: () { (Hash[Symbol, untyped]) -> void } -> Pipeline
+    def run: (?network: Symbol, ?queue_size: Integer, ?logger: untyped, ?reporter: untyped, ?context: Hash[untyped, untyped]) -> Array[untyped]
+  end
+
+  module DSL
+    class DuplicateTaskError < ArgumentError
+    end
+    class UndefinedTaskError < ArgumentError
+    end
+    class CyclicDependencyError < ArgumentError
+    end
+    class DisconnectedGraphError < ArgumentError
+    end
+
+    class Builder
+      def task: (Symbol type, String | Symbol name, ?to: String | Symbol | Array[String | Symbol] | nil, ?workers: Integer | Symbol, ?params: Hash[untyped, untyped]) ?{ (Task) -> void } -> untyped
+    end
+  end
+
+  class Message < SimpleDelegator
+    attr_reader from: String
+    attr_reader origin: String
+    attr_reader hops: Array[String]
+    attr_reader timestamp: Time
+    attr_reader sent_at: Time
+    attr_reader metadata: Hash[untyped, untyped]
+    def initialize: (untyped payload, from: String | Symbol, ?origin: String | Symbol | nil, ?hops: Array[String | Symbol] | nil, ?timestamp: Time | nil, ?metadata: Hash[untyped, untyped] | nil) -> void
+    def raw: () -> untyped
+  end
+
+  class Task
+    attr_reader name: String
+    attr_reader params: Hash[untyped, untyped]
+    def metrics: () -> Hash[untyped, untyped]
+    def each_recv: () ?{ (Message) -> void } -> untyped
+    def send: (untyped data, ?to: String | Symbol | nil, ?origin: String | Symbol | nil, ?metadata: Hash[untyped, untyped] | nil) -> untyped
+    def emit: (untyped data) -> untyped
+    def report: (?Hash[untyped, untyped], **untyped) -> untyped
+    def logger: (*untyped, **untyped) ?{ () -> untyped } -> untyped
+  end
 end

@@ -12,19 +12,21 @@ class Rettle
   class Task
     extend Forwardable
 
-    def initialize(type:, name:, params: {}, network: :queue, watchdog_fd:, on_failure: nil, logger: nil, report_dispatch: nil, execution_id: nil)
+    def initialize(type:, name:, params: {}, network: :queue, watchdog_fd:, on_failure: nil, logger: nil, report_dispatch: nil, execution_id: nil, worker_index: nil, pipeline: false)
       logger ||= Rettle.respond_to?(:default_logger) ? Rettle.default_logger : Logger.new($stdout, level: Logger::INFO)
-      @logger_proxy = TaskLoggerProxy.new(logger, type: type, name: name)
+      @logger_proxy = TaskLoggerProxy.new(logger, type: type, name: name, worker_index: worker_index)
       @report_dispatch, @execution_id = report_dispatch, execution_id
       @metrics = {}
+      @runtime_metrics = {}
       @params = Marshal.load(Marshal.dump(params))
-      @result_network = Network.new(type: network)
+      freeze_params(@params) if pipeline
+      @result_network = Network.new(type: network) unless pipeline
       @type = type
       @name = name
       @watchdog_fd = watchdog_fd
       @on_failure = on_failure
       # extract task is not recv
-      @network = Network.new(type: network) if type != :extract
+      @network = Network.new(type: network) if !pipeline && type != :extract
 
       type_name = type.to_s[0].upcase + type.to_s[1..]
       class_name = Object.const_get("::Rettle::Task#{type_name}")
@@ -34,6 +36,24 @@ class Rettle
     end
     attr_reader :name, :network, :error, :params, :result_network
     attr_accessor :proc
+    def metrics
+      @metrics.merge(@runtime_metrics)
+    end
+
+    def freeze_params(value, seen = {})
+      return value if seen[value.object_id]
+      seen[value.object_id] = true
+      case value
+      when Hash
+        value.each { |key, item| freeze_params(key, seen); freeze_params(item, seen) }
+      when Array
+        value.each { |item| freeze_params(item, seen) }
+      else
+        value.instance_variables.each { |name| freeze_params(value.instance_variable_get(name), seen) }
+      end
+      value.freeze
+    end
+    private :freeze_params
 
     def logger(message = nil, positional_level = nil, level: :info, &block)
       return @logger_proxy if message.nil? && !block && positional_level.nil?
@@ -44,19 +64,67 @@ class Rettle
     def each_recv
       if block_given?
         while true do
-          data = read
+          data = @pipeline_input ? @pipeline_input.pop : read
           break if data.nil?
+          record_transit(data) if @pipeline_input && data.is_a?(Rettle::Message)
           yield data
         end
       end
     end
 
-    def send(data)
+    def record_transit(message)
+      elapsed = Time.now - message.sent_at
+      stats = (@runtime_metrics[:transit] ||= { count: 0, total: 0.0, min: nil, max: nil, sources: {} })
+      stats[:count] += 1
+      stats[:total] += elapsed
+      stats[:min] = [stats[:min], elapsed].compact.min
+      stats[:max] = [stats[:max], elapsed].compact.max
+      stats[:sources][message.from] = stats[:sources].fetch(message.from, 0) + 1
+      end_to_end = Time.now - message.timestamp
+      overall = (@runtime_metrics[:end_to_end] ||= { count: 0, total: 0.0, min: nil, max: nil })
+      overall[:count] += 1
+      overall[:total] += end_to_end
+      overall[:min] = [overall[:min], end_to_end].compact.min
+      overall[:max] = [overall[:max], end_to_end].compact.max
+    end
+
+    def configure_pipeline(input, outputs, results, result_lock, transport:)
+      @pipeline_input, @pipeline_outputs = input, outputs
+      @pipeline_results, @pipeline_result_lock = results, result_lock
+      @pipeline_transport = transport
+    end
+
+    def send(data, to: nil, origin: nil, metadata: nil)
+      if @pipeline_outputs
+        targets = to ? [to.to_s] : @pipeline_outputs.keys
+        targets.each { |target| raise ArgumentError, "unknown target: #{target}" unless @pipeline_outputs.key?(target) }
+        message = if data.is_a?(Rettle::Message)
+          Rettle::Message.new(data.raw, from: @name, origin: origin || data.origin,
+                              hops: data.hops + [@name.to_s], timestamp: data.timestamp,
+                              metadata: metadata || data.metadata)
+        else
+          Rettle::Message.new(data, from: @name, origin: origin, metadata: metadata)
+        end
+        # Snapshot all branches before publishing any of them so that one
+        # consumer cannot mutate a payload while another is being copied.
+        if @pipeline_transport == :pipe && targets.size == 1
+          # The pipe serializes the message before sending it.
+          @pipeline_outputs.fetch(targets.first).push(message)
+        elsif !targets.empty?
+          serialized = Marshal.dump(message)
+          targets.each { |target| @pipeline_outputs.fetch(target).push(Marshal.load(serialized)) }
+        end
+        return
+      end
       raise ArgumentError, "extract tasks have no input channel" unless @network
       write(data)
     end
 
     def emit(data)
+      if @pipeline_results
+        snapshot = Marshal.load(Marshal.dump(data))
+        return @pipeline_result_lock.synchronize { @pipeline_results << snapshot }
+      end
       @result_network.write([Marshal.dump(data)])
     end
 

@@ -1,13 +1,18 @@
 # frozen_string_literal: true
 
+require_relative "errors"
+
 class Rettle
   class Network
     QUEUE_SIZE = 256
-    ProtocolError = Class.new(StandardError)
-    ClosedChannelError = Class.new(StandardError)
+    ProtocolError = Class.new(Rettle::Error)
+    ClosedChannelError = Class.new(Rettle::Error)
 
-    def initialize(type: :queue)
+    def initialize(type: :queue, queue_size: QUEUE_SIZE)
       @type = type
+      @queue_size = queue_size
+      @read_lock = Mutex.new
+      @write_lock = Mutex.new
       setup_channel
     end
 
@@ -16,13 +21,26 @@ class Rettle
       when :pipe
         @channel = IO.pipe
       when :queue
-        @channel = SizedQueue.new(QUEUE_SIZE)
+        @channel = SizedQueue.new(@queue_size)
       else
         raise ArgumentError, "unsupported transport: #{@type.inspect}"
       end
     end
 
     def read
+      return @read_lock.synchronize { read_pipe } if @type == :pipe
+      @channel.pop
+    end
+
+    def pop
+      read
+    end
+
+    def push(data)
+      write(data)
+    end
+
+    def read_pipe
       case @type
       when :pipe
         fd = @channel[0]
@@ -48,9 +66,17 @@ class Rettle
     rescue ProtocolError
       close_reader
       raise
+    rescue IOError
+      raise unless @channel[0].closed?
+      nil
     end
 
     def write(data)
+      return @write_lock.synchronize { write_item(data) } if @type == :pipe
+      write_item(data)
+    end
+
+    def write_item(data)
       raise ArgumentError, "nil is reserved for end of stream" if data.nil?
       case @type
       when :pipe
@@ -69,9 +95,15 @@ class Rettle
     end
 
     def close_reader
-      return unless @type == :pipe
-
-      @channel[0].close unless @channel[0].closed?
+      case @type
+      when :pipe
+        @channel[0].close unless @channel[0].closed?
+      when :queue
+        @channel.close
+        @channel.clear
+      end
+    rescue IOError
+      # Another thread may have closed the pipe after the closed? check.
     end
 
     def close
