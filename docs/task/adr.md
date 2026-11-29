@@ -34,7 +34,7 @@ In defining and refining the `Rettle::Task` subsystem, we must address key archi
 | **Pipeline Supervision & Errors** | Fail-Fast IPC Watchdog Pipe with Re-raised Exceptions | Immediate abort of peer tasks upon failure and propagation of the original exception to caller without invoking `Kernel.exit`. |
 | **Thread Safety & State Hygiene** | Complete Elimination of `Dir.chdir` and Class Mutation | Avoids process-global race conditions in multi-threaded workers (Solid Queue); attaches helpers via instance `extend`. |
 | **Downloader & Ingestion** | Chunked Disk Streaming with Redirects, Retries & Conditional Cache | Prevents OOM crashes on multi-gigabyte downloads; handles network flakiness; skips redundant processing via 304 Not Modified. |
-| **Parameters & Result Collection** | Explicit Parameter Injection & `emit` / `results` Message-Passing | Provides explicit data flow; authors remain responsible for shared state and backend-specific behavior. |
+| **Parameters & Result Collection** | Explicit Parameter Injection & Per-Task Emission | Provides explicit data flow; authors remain responsible for shared state and backend-specific behavior. |
 | **Task Isolation & Topology** | Task Parameter (`task`) & Declarative `to:` Option | Enables explicit data flow and topology; authors avoid outer dependencies. |
 | **Message Encapsulation** | Transparent `Rettle::Message` via Delegator Pattern | Provides seamless access to payload methods while transparently exposing metadata (`.from`, `.raw`) without breaking consumer contracts. |
 | **Task Worker Pools & Concurrency** | Competing Consumers (`workers: N`) on Shared Channels | Enables trivial horizontal scaling for bottleneck tasks; automatically balances workloads across workers (work-stealing) with coordinated EOF termination. |
@@ -161,36 +161,9 @@ The default downloader initially relied on `Net::HTTP.get(uri)`, which reads the
 
 ---
 
-### 3.6 Decision 6: Explicit Parameter Injection and Result Collection via emit
+### 3.6 Decision 6: Task parameters and emitted results
 
-#### Context
-In ETL pipelines, tasks frequently require runtime configuration parameters (e.g., target endpoints, date ranges, or batch sizes) and need to return execution summaries or collected records to the caller (e.g., in unit tests or downstream job orchestrators).
-Previously, callers often relied on Ruby closures capturing outer local variables (such as `received = []` inside test definitions or tasks). While this pattern functions in shared-memory multi-threaded execution, it causes severe architectural issues:
-1. **Breakage under Process Isolation (`fork`)**: When tasks execute in separate OS processes, memory is isolated. Mutations to captured outer variables inside child processes do not propagate to the parent, silently breaking tests and application logic upon process termination.
-2. **Race Conditions in Multi-Threading**: Unsynchronized writes to shared closures across concurrently running task threads introduce race conditions and non-deterministic behavior.
-3. **Violation of Encapsulation**: Implicit closure captures couple task definitions tightly to the enclosing scope, hindering reusability and execution backend flexibility.
-
-#### Decision
-1. **Shared Mutable State**: Authors should avoid capturing or mutating shared state. Ruby permits it; Rettle does not enforce isolation, and authors must synchronize intentional sharing.
-2. **Explicit Parameter Injection**:
-   * Allow supplying initial parameters explicitly when defining tasks (e.g., `etl.task(:name, params: { ... })`).
-   * Expose parameters within the task execution block via a clean instance accessor (`task.params`), eliminating the need to capture mutable external variables.
-3. **Parent-Facing Channel via `task.emit`**:
-   * Introduce a `task.emit(payload)` method enabling tasks to transmit result payloads back to the pipeline supervisor.
-   * Back this communication channel with existing `Rettle::Network` primitives (thread-safe bounded queues in thread mode, IPC pipes with serialization in process/fork mode).
-4. **Result Aggregation into `etl.results`**:
-   * Upon pipeline completion (`run` / `run!`), the pipeline supervisor collects all emitted payloads from all tasks and exposes them via `etl.results`.
-
-#### Consequences
-* **Positive**:
-  * **Explicit Data Flow**: Parameters and results make dependencies visible and help authors adapt to different execution backends.
-  * **Reduced Coupling**: Message passing reduces the need for shared mutable state but cannot prevent race conditions in user code.
-  * **Clean Testing Ergonomics**: Unit and integration tests can inspect pipeline execution results via `etl.results` without declaring dummy accumulator arrays.
-* **Negative / Trade-offs**:
-  * Payloads sent via `task.emit` must be serializable (e.g., via `Marshal`) to support multi-process execution.
-  * Tests and pipelines relying on outer variable mutations should use `params` and `task.emit` when portability or safe concurrency is needed.
-
----
+Task parameters are copied and frozen. `etl.task` returns a result handle. Workers call `task.emit` to append Marshal-copied values to that logical task's results; the block return value is ignored. After a successful run `values` returns the task's emitted values as an array. Values are unavailable before or during a run and after failure. A new run replaces them, and order across workers is unspecified. Results are held in memory; process execution requires separate design.
 
 ### 3.7 Decision 7: Task Execution Boundary & Declarative Topology
 

@@ -24,7 +24,7 @@ A `Task` encapsulates:
 * **Worker Scalability**: Supporting horizontal scaling within a single logical task definition via `workers: N` using competing consumers on shared communication channels.
 * **Domain Helpers**: Reusable routines tailored to ETL operations (e.g., streaming download, decompression, character encoding conversion, buffered export).
 * **Execution Boundary**: An independent execution context whose execution mechanics (currently `Thread`) can be varied without changing user-facing pipeline definitions.
-* **Explicit Data Flow**: Parameters, messages and emitted results provide explicit interfaces. Authors must avoid unsafe sharing of external mutable state or provide synchronization; Rettle does not enforce isolation.
+* **Explicit Data Flow**: Parameters, messages and emitted task results provide explicit interfaces. Authors must avoid unsafe sharing of external mutable state or provide synchronization; Rettle does not enforce isolation.
 
 ---
 
@@ -75,11 +75,13 @@ Task-to-task communication is mediated by the `Rettle::Network` abstraction, pro
   3. The supervisor re-raises the original exception to the caller (`Rettle#run` / `run!`).
   4. The library never calls `exit`, allowing enclosing job runners (ActiveJob, Rake, test suites) to retry, log, or alert normally.
 
-### 2.4 Task Parameters & Result Collection (`emit` / `results`)
+### Task results
+
+`etl.task` returns a `Rettle::TaskResult`. Each `task.emit(data)` copies its value using Marshal and appends it to the logical task's results, shared by its workers. After the whole pipeline succeeds, `values` returns a copy of the result array. Empty results and nil values are retained; emission order across workers is unspecified. Before or during a run and after failure, `values` raises; a new run invalidates the previous values. The block's return value is ignored. Results are held in memory, and process workers remain future work.
+
+### 2.4 Task Parameters and Results
 To make data flow explicit and reduce reliance on shared closures:
 * **Explicit Parameter Injection**: Tasks accept initial parameters explicitly via `etl.task(name, params: { ... })`, accessible within the task execution block via `task.params`, eliminating dependency on captured external variables.
-* **Output Emission (`task.emit`)**: Tasks can communicate completion status or summary outputs back to the pipeline supervisor using `task.emit(payload)`. This utilizes a dedicated supervisor-facing communication channel backed by `Rettle::Network` primitives.
-* **Result Aggregation (`etl.results`)**: Upon pipeline completion, the parent supervisor collects all emitted items from tasks into `etl.results`, making task execution outcomes inspectable without thread-shared mutable variables.
 
 ---
 
@@ -163,8 +165,8 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
 
 ### 4.5 Task Parameters & Result Collection
 * **FR-16 (Explicit Parameter Injection)**: `etl.task` must accept initial parameters (`params: ...`) and make them accessible inside the task block via `task.params`, removing the need to capture mutable external closures.
-* **FR-17 (Result Emission & Aggregation)**: `Task#emit` must allow tasks to transmit arbitrary serializable result data to the parent pipeline. The pipeline supervisor must collect emitted payloads and expose them via `etl.results` upon completion.
-* **FR-18 (Explicit Communication)**: Provide streaming channels (`Network`) and result emission (`emit`) for task data exchange. Authors are responsible for avoiding unsafe shared memory and synchronizing intentional sharing; Rettle does not enforce this.
+* **FR-17 (Task results)**: Each task result handle exposes values emitted by all workers of that task.
+* **FR-18 (Explicit Communication)**: Provide streaming channels for task data exchange; authors manage shared state safely.
 
 ### 4.6 Concurrency Scaling & Declarative Topology
 * **FR-19 (Task Worker Pools)**: Must support `workers: N` (or `workers: :cpu`) on task definitions, spawning N concurrent worker threads that consume from the task's shared inbound channel (competing consumers). Must coordinate EOF signals across worker topologies (`1:N`, `N:M`, `N:1`), ensuring downstream channels close only after all contributing workers complete.
