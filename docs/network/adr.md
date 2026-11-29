@@ -2,7 +2,28 @@
 
 [日本語 (Japanese)](adr.ja.md)
 
+* **Status**: Accepted
+* **Date**: 2026-11-21 (Updated: 2026-11-30)
+* **Deciders**: Rettle Core Contributors
+* **Consulted**: `docs/network/prd.md`, `docs/adr.md`, `docs/task/adr.md`, `lib/rettle/network.rb`
+
 This document records the architectural and design decisions established for the `Rettle::Network` communication subsystem within the Rettle ETL framework.
+
+---
+
+## Decision Summary
+
+| Decision Area | Chosen Approach | Primary Rationale |
+| :--- | :--- | :--- |
+| **Channel Abstraction** | Transport-Agnostic Unified Channel (`read`, `write`, `close`, `close_reader`) | Decouples ETL task logic from underlying concurrency primitives (threads, pipes, sockets). |
+| **Transport Strategy** | Dual Transport: Bounded In-Memory Queue (`:queue`) and IPC Pipe (`:pipe`) | Provides an in-memory channel and a framed pipe transport; declarative sends snapshot messages. |
+| **Wire Protocol** | Length-Prefixed Hex-Encoded Marshal Serialization | Delimits stream messages cleanly over byte streams (`IO.pipe`) without framing collisions. |
+| **Lifecycle & EOF** | Coordinated EOF via Upstream Producer Reference Counting | Ensures channels remain open during fan-in and multi-worker execution until all writers complete. |
+| **Validation & Errors** | Rejection of `nil` Writes, Dedicated `ClosedChannelError` & `ProtocolError` | Preserves `nil` strictly for EOF; isolates broken pipes and malformed framing safely. |
+| **Cancellation** | Explicit Reader Cancellation (`close_reader`) vs. Writer Closure (`close`) | Allows draining buffered items on normal termination while unblocking readers immediately on abort. |
+| **Topology & Wiring** | Ahead-of-Time DAG Channel Wiring, Auto-Connect, and Multi-Target Routing | Resolves topology statically from `to:` declarations; supports fan-in multiplexing and fan-out dispatch. |
+| **Message Encapsulation** | Transparent `Rettle::Message` Envelope via `SimpleDelegator` | Preserves direct payload method access while providing source provenance (`.from`) and metadata (`.raw`). |
+| **Worker Pools** | Shared Inbound Channels with Competing Consumers (Work-Stealing) | Dynamically balances workloads across worker pools (`workers: N`) with coordinated EOF teardown. |
 
 ---
 
@@ -20,6 +41,7 @@ ETL pipeline tasks (`extract`, `transform`, `load`) need to stream data across v
   * `read`: Consumes and returns the next object from the channel, returning `nil` on stream closure/EOF.
   * `write(data)`: Serializes (if required) and transmits data into the channel, blocking if buffer capacity is saturated.
   * `close`: Closes the transmission end of the channel, signaling completion to downstream consumers.
+  * `close_reader`: Closes the receiving end of the channel, unblocking pending readers during early cancellation.
 * Tasks interact with the network exclusively through `Task#send` (which calls `Network#write`) and `Task#each_recv` (which iterates over `Network#read` until `nil`).
 
 ### Consequences
@@ -38,30 +60,28 @@ ETL pipeline tasks (`extract`, `transform`, `load`) need to stream data across v
 Accepted
 
 ### Context
-Rettle pipelines support both multi-threaded and multi-process execution models:
-1. Multi-threaded execution benefits from shared process memory, low latency, and zero object copying.
-2. Multi-process execution isolates tasks into dedicated OS processes, bypassing Ruby GVL limitations on CPU-bound workloads and providing process crash isolation.
+Rettle currently runs workers as threads and supports queue and pipe channels. Process and Ractor workers, including their interaction with Network and the safety of forking a multithreaded host, require separate design.
 
-A single transport mechanism cannot optimally serve both scenarios: in-memory queues cannot bridge separate processes, while inter-process pipes introduce serialization overhead unnecessary for threads.
+Queue and pipe are transport choices; selecting a pipe does not start a process.
 
 ### Decision
 * Provide two first-class transport implementations selectable via `type`:
-  1. **Thread Transport (`type: :queue`)**:
+  1. **Queue Transport (`type: :queue`)**:
      * Backed by `Thread::SizedQueue.new(256)`.
-     * Operates purely in-memory with zero serialization or copy overhead.
+     * Direct channel operations pass references in memory; declarative task sends snapshot messages before delivery.
      * Enforces backpressure by suspending the calling thread when the queue reaches 256 items.
-  2. **Process Transport (`type: :pipe`)**:
+  2. **Pipe Transport (`type: :pipe`)**:
      * Backed by `IO.pipe` (anonymous unidirectional Unix pipe).
-     * Provides clean process separation suitable for forked child processes.
+     * Uses framed serialization between the current thread workers; it does not create processes.
      * Enforces OS-level backpressure through kernel pipe buffer blocking when the downstream reader is slow.
 
 ### Consequences
 * **Positive**:
-  * Optimal performance for thread-based pipelines without serialization penalties.
-  * Safe, memory-isolated streaming for multi-process pipelines.
+  * Bounded in-memory queues support thread-based pipelines; message snapshots add serialization overhead.
+  * A framed byte-stream transport that can be used by thread workers.
   * Consistent backpressure behavior across both concurrency modes, strictly preventing out-of-memory errors.
 * **Negative**:
-  * Developers must ensure data passed across `:pipe` is serializable via `Marshal`.
+  * Declarative pipeline message payloads must be `Marshal`-serializable for both transports: `task.send` snapshots messages before queue delivery, while pipe framing serializes them. Direct queue operations on `Network` still pass references.
 
 ---
 
@@ -95,44 +115,195 @@ When streaming arbitrary Ruby objects over stream-oriented transports (such as `
 
 ---
 
-## ADR-NET-004: Lifecycle Management, EOF Propagation, and Single-Direction Teardown
+## ADR-NET-004: Coordinated Lifecycle Management, EOF Propagation, and Producer Reference Counting
+
+### Status
+Accepted (Updated to supersede single-writer restriction)
+
+### Context
+In streaming ETL pipelines, downstream tasks must terminate cleanly when upstream stages complete processing. Lingering worker threads or processes holding open file descriptors can cause deadlocks, resource exhaustion, or hanging pipelines.
+
+Previously, Rettle enforced a strict Single Input Principle (one writer per channel) because multiple independent writers closing the same channel could trigger premature downstream EOF. With the adoption of ahead-of-time DAG resolution, fan-in multiplexing (ADR-005), and task worker pools (ADR-007), multiple upstream tasks and concurrent worker threads now frequently write into a single shared inbound channel.
+
+### Decision
+* Implement **Producer Reference Counting** for all channels receiving data from multiple upstream producers or worker threads:
+  1. **Reference Tracking**:
+     * Each downstream inbound channel tracks the number of active upstream producers connected to it.
+     * The count is initialized during pipeline resolution to the total number of connected upstream tasks (and their respective worker threads).
+  2. **Coordinated Closure**:
+     * When an upstream task or worker completes its execution block, it calls `close_producer` (or notifies completion to the channel).
+     * The channel decrements its active producer counter.
+     * The physical writer endpoint (`SizedQueue#close` or `@fds[1].close`) is executed **only when the active producer count reaches zero**.
+  3. **Consumer Drainage & Termination**:
+     * Closing `:queue` unblocks all waiting consumer threads, which drain buffered items and receive `nil` (EOF).
+     * Closing `:pipe` write descriptor delivers `EOFError` to readers once all buffered bytes are consumed, returning `nil`.
+     * Downstream `Task#each_recv` iterators exit naturally upon receiving `nil`.
+
+### Consequences
+* **Positive**:
+  * Safely enables fan-in multiplexing and worker pool scaling without premature channel closure or data loss.
+  * Prevents pipeline hangs, orphaned threads, and leaked file descriptors.
+  * No sentinel tokens (e.g., `:eof`) required in application data payloads.
+* **Negative**:
+  * The channel layer must track producer registration and handle thread-safe atomic decrement operations.
+
+---
+
+## ADR-NET-005: Channel Validation and Stream Error Taxonomy
 
 ### Status
 Accepted
 
 ### Context
-In streaming ETL pipelines, downstream tasks must terminate cleanly when upstream stages complete processing. Lingering worker threads or processes holding open file descriptors can cause deadlocks, resource exhaustion, or hanging pipelines.
+Channels must handle edge cases—such as attempts to write `nil`, broken pipes, and stream corruption—deterministically and safely across both thread and process transports.
 
 ### Decision
-* Enforce a strictly unidirectional streaming lifecycle:
-  * Upstream tasks act exclusively as writers to downstream channels.
-  * Downstream tasks (`:transform`, `:load`) initialize and own their receiving channel.
-  * Upstream tasks receive receiver task network instances during `Rettle#connect`.
-* **Graceful Teardown**:
-  * Upon exiting the task execution block, `Rettle#connect` automatically calls `close` on all connected downstream task networks.
-  * Closing `:pipe` shuts down `@fds[1]` (the write end), causing the reader `@fds[0]` to encounter `EOFError` once buffered data is exhausted.
-  * Closing `:queue` invokes `SizedQueue#close`, allowing remaining queued items to be drained before `pop` returns `nil`.
-* Downstream tasks process items via `each_recv`, which naturally exits when `read` evaluates to `nil`.
+* **Reject `nil` Writes**: Passing `nil` to `Network#write` raises `ArgumentError`. `nil` is strictly reserved as the internal stream termination (EOF) sentinel.
+* **Transport Whitelist**: Only `:queue` and `:pipe` are valid transport types during initialization.
+* **Stream Error Classification**:
+  * Raise `Rettle::Network::ClosedChannelError` when attempting to write to a channel whose writer or reader has closed (e.g., broken pipe `EPIPE` or closed queue).
+  * Raise `Rettle::Network::ProtocolError` when encountering invalid framing headers, truncated payloads, or deserialization failures over stream transports (`:pipe`).
+* **Error Teardown**: Upon a `ProtocolError`, the channel closes the reader file descriptor immediately to halt corrupted stream consumption.
 
 ### Consequences
 * **Positive**:
-  * Elimination of custom termination sentinel tokens (e.g., `:eof` symbols) that could collide with valid pipeline payloads.
-  * Automatic, predictable resource cleanup without hanging threads or abandoned pipes.
+  * Consistent error contracts across in-memory queues and IPC pipes.
+  * Unambiguous EOF signaling.
+  * Fail-fast detection of framing corruption and broken pipe boundaries.
 * **Negative**:
-  * Requires strict adherence to the Single Input Principle (one writer connection per channel) to prevent premature channel closure before all upstream producers complete.
+  * Applications cannot transmit literal `nil` payloads across channels (applications should wrap optional values in structures or hashes).
 
-## ADR-NET-005: Channel validation and stream errors
+---
 
-### Status
-Accepted
-
-### Decision
-Only `:queue` and `:pipe` are valid transports. Reject `nil` writes because `nil` signals EOF. Close the pipe reader on EOF, after draining buffered frames. Raise `Rettle::Network::ProtocolError` for invalid or truncated frames and `Rettle::Network::ClosedChannelError` for a broken pipe. Writer closure remains separate so consumers can drain the stream.
-
-## ADR-NET-006: Reader cancellation and closed writes
+## ADR-NET-006: Reader Cancellation and Closed Writes
 
 ### Status
 Accepted
 
+### Context
+During pipeline error handling or task aborts (e.g., when a watchdog alert is triggered), waiting consumer threads or reader processes must be unblocked immediately without waiting for upstream producers to finish writing. Conversely, normal completion requires allowing downstream consumers to drain buffered items.
+
 ### Decision
-Keep `close` as writer closure so buffered data can drain. Provide `close_reader` for cancellation; receiving tasks invoke it on termination, and pipe protocol errors close the reader. Writes to a closed channel raise `ClosedChannelError` for both transports. Invalid serialized payloads raise `ProtocolError`.
+* Separate writer completion from reader cancellation:
+  1. `close`: Closes the transmission end of the channel. Buffered items remain available for reading until fully drained.
+  2. `close_reader`: Closes the receiving end immediately:
+     * For `:pipe`, closes the read descriptor (`@fds[0]`), causing pending or subsequent `IO#read` operations to abort.
+     * For `:queue`, closes and unblocks waiting readers.
+  3. Writes attempted after either `close` or `close_reader` raise `Rettle::Network::ClosedChannelError`.
+
+### Consequences
+* **Positive**:
+  * Clean separation between normal EOF drainage and fail-fast task cancellation.
+  * Enables the pipeline supervisor to unblock all consumer threads instantly upon fatal errors.
+* **Negative**:
+  * Senders writing into a cancelled channel must expect `ClosedChannelError`.
+
+---
+
+## ADR-NET-007: Ahead-of-Time DAG Channel Wiring and Multiplexed Routing (Fan-In and Fan-Out)
+
+### Status
+Accepted
+
+### Context
+ETL pipelines require flexible topologies, including sequential pipelines, multi-producer aggregation (fan-in), and multi-consumer distribution (fan-out). In earlier designs, channel connections were dynamically established via imperative runtime calls, which prevented static validation and coupled tasks to pipeline wiring.
+
+### Decision
+* **Ahead-of-Time Channel Resolution**:
+  * During pipeline execution preparation (`run`), each task definition's inbound channel is instantiated.
+  * Outbound routing tables are constructed declaratively from `to:` declarations:
+    * **Sequential Auto-Connect**: When `to:` is omitted, the task automatically connects to the next task in definition order (`task_1 -> task_2 -> ... -> task_n`), regardless of task types.
+    * **Explicit Target**: `to: 'task_name'` binds outbound writes directly to the destination task's inbound channel.
+    * **Fan-Out**: `to: ['target_a', 'target_b']` binds multiple outbound channels to the sending task.
+* **Fan-In (Multiplexing)**:
+  * Multiple upstream tasks targeting the same downstream task share references to the destination's inbound channel.
+  * The channel safely synchronizes concurrent writes and coordinates EOF via producer reference counting (ADR-NET-004).
+* **Fan-Out (Targeted Routing & Broadcasting)**:
+  * Calling `task.send(data, to: 'target_a')` routes the message specifically to the `'target_a'` inbound channel.
+  * Calling `task.send(data)` without a target broadcasts the item to all connected downstream channels.
+
+### Consequences
+* **Positive**:
+  * Clean declarative pipeline topology without runtime wiring boilerplate.
+  * Cycle detection, unreachable node checks, and channel pre-allocation happen before tasks run.
+  * High routing flexibility supporting both targeted dispatch and stream broadcasting.
+* **Negative**:
+  * Dynamic topology reconfiguration during execution is not supported.
+
+---
+
+## ADR-NET-008: Transparent Message Wrapping (`Rettle::Message`) via Delegation
+
+### Status
+Accepted
+
+> [!NOTE]
+> Detailed architectural decisions regarding the `Rettle::Message` envelope, multi-hop lineage, lifecycle propagation, collision resolution, and IPC serialization are consolidated in [Message Subsystem ADR (`docs/message/adr.md`)](../message/adr.md).
+
+### Context
+In multiplexed fan-in or complex branching pipelines, downstream tasks frequently need to determine which upstream stage generated a given data record. Requiring developers to manually bundle metadata into custom hashes or envelopes creates boilerplate, breaks downstream method access expectations, and complicates payload processing.
+
+### Decision
+* Encapsulate every item traversing the network layer inside a `Rettle::Message` envelope:
+  1. **Automatic Ingestion Wrapping**:
+     * When `task.send(data)` is invoked, `Rettle::Network` wraps the payload into `Rettle::Message.new(data, from: task.name)` before writing to the channel.
+  2. **Transparent Delegation (`SimpleDelegator`)**:
+     * `Rettle::Message` inherits from Ruby's `SimpleDelegator` (or delegates all unknown methods to `@payload`).
+     * Downstream tasks in `task.each_recv do |data|` access domain methods and keys directly (e.g., `data[:id]`, `data.name`).
+  3. **Provenance & Metadata Inspection**:
+     * `data.from`: Returns the name of the upstream task that sent the message.
+     * `data.raw`: Returns the unwrapped underlying payload object.
+  4. **Serialization Preservation**:
+     * For `:pipe` transports, `Rettle::Message` serializes cleanly via `Marshal`, preserving `.from` provenance across process boundaries.
+
+### Consequences
+* **Positive**:
+  * Transparent origin tracking across complex DAG topologies without manual wrapping boilerplate.
+  * Backwards-compatible with existing downstream code expecting direct payload access.
+* **Negative**:
+  * Minor memory allocation overhead per message wrapper.
+  * Payload methods named `from` or `raw` will be shadowed by the wrapper (accessible via `data.raw.from` if necessary).
+
+---
+
+## ADR-NET-009: Competing Consumers on Shared Channels for Task Worker Pools
+
+### Status
+Accepted
+
+### Context
+ETL pipelines frequently encounter performance bottlenecks in CPU-heavy transformations or rate-limited I/O operations. Scaling such stages previously required manually declaring duplicate tasks and implementing custom dispatching logic.
+
+### Decision
+* Implement **Competing Consumers (Work-Stealing)** on shared `Rettle::Network` channels for tasks configured with `workers: N` (or `workers: :cpu`):
+  1. **Shared Inbound Channel**:
+     * All N worker threads belonging to a task definition share a single inbound `Rettle::Network` channel.
+  2. **Work-Stealing Distribution**:
+     * Workers concurrently invoke `read` on the shared channel via `task.each_recv`.
+     * The underlying synchronization (`SizedQueue` mutexes or synchronized pipe reads) ensures that each message is consumed by exactly one available worker.
+     * Workloads automatically balance dynamically across workers according to individual item processing durations.
+  3. **Topology Agnosticism**:
+     * Seamlessly supports `1:N` distribution, `N:M` processing, and `N:1` aggregation.
+     * Upstream senders simply call `task.send(data)` without knowing downstream worker counts.
+  4. **Coordinated Worker Teardown**:
+     * Closing the inbound channel (after all upstream producers complete) unblocks all N competing worker threads with `nil`, ensuring all workers terminate cleanly once buffered items are drained.
+
+### Consequences
+* **Positive**:
+  * Effortless horizontal scaling for bottleneck stages via a single configuration parameter (`workers:`).
+  * Dynamic, optimal load balancing without central scheduler contention.
+  * Unifies 1:N dispatching, N:M processing, and N:1 collection under a single channel primitive.
+* **Negative**:
+  * Processing order across parallel workers is non-deterministic.
+  * Future process-based worker pools and descriptor ownership require separate design.
+
+---
+
+## References
+
+* **Subsystem PRD**: [docs/network/prd.md](prd.md)
+* **Task Subsystem ADR**: [docs/task/adr.md](../task/adr.md)
+* **Framework Architecture Decisions**: [docs/adr.md](../adr.md) (ADR-002, ADR-005, ADR-006, ADR-007)
+* **Implementation**:
+  * `lib/rettle/network.rb`
+  * `lib/rettle/message.rb`

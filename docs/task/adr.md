@@ -3,9 +3,9 @@
 [日本語 (Japanese)](adr.ja.md)
 
 * **Status**: Accepted
-* **Date**: 2026-11-21
+* **Date**: 2026-11-21 (Updated: 2026-11-30)
 * **Deciders**: Rettle Core Contributors
-* **Consulted**: `docs/task/prd.md`, `lib/rettle/task*.rb`, `lib/rettle/network.rb`
+* **Consulted**: `docs/task/prd.md`, `docs/adr.md`, `lib/rettle/task*.rb`, `lib/rettle/network.rb`
 
 ---
 
@@ -19,6 +19,9 @@ In defining and refining the `Rettle::Task` subsystem, we must address key archi
 3. **Supervision and Library-Friendly Error Semantics**: How should failures in concurrently running tasks be detected and propagated to enclosing application frameworks (e.g., ActiveJob, Solid Queue, Rake) without process abortion?
 4. **Thread Safety and Process-Global State Hygiene**: How can task helpers perform file, network, and archive operations concurrently without mutating process-wide state (such as `Dir.pwd`)?
 5. **Streaming Downloader and Cache Strategy**: How should large data sources be fetched reliably without unbounded memory usage or redundant network transfers?
+6. **Task Isolation & Pipeline Topology**: How can task execution logic be isolated from pipeline topology and connection wiring without outer pipeline references or fragile closures?
+7. **Item Provenance & Message Semantics**: How can receiving tasks identify the originating source of an item under multiplexed fan-in or branching topologies without intrusive manual wrapping in user logic?
+8. **Intra-Task Scalability & Bottleneck Handling**: How can computationally intensive or slow stages scale horizontally within the pipeline without manual task duplication or complex partitioning logic?
 
 ---
 
@@ -26,12 +29,15 @@ In defining and refining the `Rettle::Task` subsystem, we must address key archi
 
 | Decision Area | Chosen Approach | Primary Rationale |
 | :--- | :--- | :--- |
-| **Execution Model** | Abstract Processing Unit with Pluggable Backend (Current: `Thread`) | Decouples task logic from concurrency; enables future multi-process (`fork`) or `Ractor` execution without changing pipeline DSL. |
+| **Execution Model** | Abstract Processing Unit with Pluggable Backend (Current: `Thread`) | Decouples task logic from concurrency; leaves future `fork` and `Ractor` execution for separate design, including its interaction with Network. |
 | **Data Flow & Backpressure** | Bounded Channel via `Rettle::Network` (`SizedQueue` / `IO.pipe`) | Enforces backpressure naturally by blocking upstream senders; prevents out-of-memory errors on high-throughput streams. |
 | **Pipeline Supervision & Errors** | Fail-Fast IPC Watchdog Pipe with Re-raised Exceptions | Immediate abort of peer tasks upon failure and propagation of the original exception to caller without invoking `Kernel.exit`. |
 | **Thread Safety & State Hygiene** | Complete Elimination of `Dir.chdir` and Class Mutation | Avoids process-global race conditions in multi-threaded workers (Solid Queue); attaches helpers via instance `extend`. |
 | **Downloader & Ingestion** | Chunked Disk Streaming with Redirects, Retries & Conditional Cache | Prevents OOM crashes on multi-gigabyte downloads; handles network flakiness; skips redundant processing via 304 Not Modified. |
-| **Parameters & Result Collection** | Explicit Parameter Injection & `emit` / `results` Message-Passing | Enforces strict share-nothing isolation; eliminates race conditions from shared closures; guarantees identical semantics under multi-process (`fork`) and `Ractor` execution. |
+| **Parameters & Result Collection** | Explicit Parameter Injection & `emit` / `results` Message-Passing | Provides explicit data flow; authors remain responsible for shared state and backend-specific behavior. |
+| **Task Isolation & Topology** | Task Parameter (`task`) & Declarative `to:` Option | Enables explicit data flow and topology; authors avoid outer dependencies. |
+| **Message Encapsulation** | Transparent `Rettle::Message` via Delegator Pattern | Provides seamless access to payload methods while transparently exposing metadata (`.from`, `.raw`) without breaking consumer contracts. |
+| **Task Worker Pools & Concurrency** | Competing Consumers (`workers: N`) on Shared Channels | Enables trivial horizontal scaling for bottleneck tasks; automatically balances workloads across workers (work-stealing) with coordinated EOF termination. |
 
 ---
 
@@ -46,17 +52,17 @@ A `Task` represents a logical stage in an ETL pipeline (`:extract`, `:transform`
 
 #### Decision
 We decouple the **Task Definition** (processing block, streaming I/O API, and domain helper modules) from the **Execution Backend**:
-1. **Interface Stability**: Developers define tasks using a unified DSL (`define_task`, `each_recv`, `send`) and type-specific helpers (`TaskCommon`, `TaskExtract`, `TaskTransform`, `TaskLoad`).
+1. **Interface Stability**: Developers define tasks using a unified DSL (`etl.task`, `each_recv`, `send`) and type-specific helpers (`TaskCommon`, `TaskExtract`, `TaskTransform`, `TaskLoad`).
 2. **Current Baseline**: Tasks run as independent Ruby `Thread` instances managed via `Task#run`.
-3. **Pluggable Architecture**: The concurrency execution model is treated as a swappable execution strategy. Future concurrency backends (such as process-based `fork` or `Ractor`) can be introduced without altering pipeline task definitions or data processing logic.
+3. **Pluggable Architecture**: The concurrency execution model is treated as a swappable execution strategy. Future backends such as `fork` or `Ractor` require separate design, including Task/Network combinations and any changes to task definitions or data processing.
 
 #### Consequences
 * **Positive**:
   * Clean separation of concerns between business ETL logic and execution mechanics.
-  * Preserves API stability across current and future Rettle versions.
-  * Allows scaling execution strategy based on workload characteristics (I/O-heavy vs. CPU-heavy).
+  * Provides a common interface for the current thread-based execution.
+  * Supports concurrent workers for the current thread-based execution.
 * **Negative / Trade-offs**:
-  * Task implementations must avoid assumptions specific to in-memory threading (e.g., mutating shared global state) to remain compatible with multi-process or actor backends.
+  * Compatibility with future backends is not guaranteed. Forking a multithreaded host and interactions with native libraries require particular care; OS support and Task/Network combinations remain undecided.
 
 ---
 
@@ -155,7 +161,7 @@ The default downloader initially relied on `Net::HTTP.get(uri)`, which reads the
 
 ---
 
-### 3.6 Decision 6: Explicit Parameter Injection and Share-Nothing Result Collection via emit
+### 3.6 Decision 6: Explicit Parameter Injection and Result Collection via emit
 
 #### Context
 In ETL pipelines, tasks frequently require runtime configuration parameters (e.g., target endpoints, date ranges, or batch sizes) and need to return execution summaries or collected records to the caller (e.g., in unit tests or downstream job orchestrators).
@@ -165,9 +171,9 @@ Previously, callers often relied on Ruby closures capturing outer local variable
 3. **Violation of Encapsulation**: Implicit closure captures couple task definitions tightly to the enclosing scope, hindering reusability and execution backend flexibility.
 
 #### Decision
-1. **Strict Prohibition of Shared Mutable State**: Formally disallow implicit closure mutations across task boundaries and between tasks and the pipeline caller. Treat tasks as share-nothing processing units communicating strictly via message passing.
+1. **Shared Mutable State**: Authors should avoid capturing or mutating shared state. Ruby permits it; Rettle does not enforce isolation, and authors must synchronize intentional sharing.
 2. **Explicit Parameter Injection**:
-   * Allow supplying initial parameters explicitly when defining tasks (e.g., `define_task(:name, params: { ... })`).
+   * Allow supplying initial parameters explicitly when defining tasks (e.g., `etl.task(:name, params: { ... })`).
    * Expose parameters within the task execution block via a clean instance accessor (`task.params`), eliminating the need to capture mutable external variables.
 3. **Parent-Facing Channel via `task.emit`**:
    * Introduce a `task.emit(payload)` method enabling tasks to transmit result payloads back to the pipeline supervisor.
@@ -177,19 +183,112 @@ Previously, callers often relied on Ruby closures capturing outer local variable
 
 #### Consequences
 * **Positive**:
-  * **Unified Semantics across Concurrency Backends**: Pipelines and test suites behave identically whether executing via `Thread`, `fork`, or `Ractor`.
-  * **Elimination of Concurrency Bugs**: No race conditions or silent data loss from unsynchronized shared memory writes.
+  * **Explicit Data Flow**: Parameters and results make dependencies visible and help authors adapt to different execution backends.
+  * **Reduced Coupling**: Message passing reduces the need for shared mutable state but cannot prevent race conditions in user code.
   * **Clean Testing Ergonomics**: Unit and integration tests can inspect pipeline execution results via `etl.results` without declaring dummy accumulator arrays.
 * **Negative / Trade-offs**:
   * Payloads sent via `task.emit` must be serializable (e.g., via `Marshal`) to support multi-process execution.
-  * Existing tests or pipelines relying on outer variable mutations must be refactored to use `params` and `task.emit`.
+  * Tests and pipelines relying on outer variable mutations should use `params` and `task.emit` when portability or safe concurrency is needed.
+
+---
+
+### 3.7 Decision 7: Task Execution Boundary & Declarative Topology
+
+#### Context
+In earlier designs, pipeline wiring was often coupled with task execution logic, or required imperative connection definitions (e.g., inline `etl.connect` calls) that referenced outer pipeline instances. This created tight coupling between the execution code and pipeline topology, impaired task reusability, and introduced fragile variable capture inside task blocks.
+
+#### Decision
+1. **Task Execution Boundary**:
+   * Use the provided block parameter (`task`) for pipeline data flow and configuration.
+   * Authors should avoid outer pipeline references and inline connection calls; Ruby allows closure captures and Rettle does not enforce isolation.
+2. **Declarative Connection Wiring via `to:`**:
+   * Tasks declare downstream connection targets directly on their definition using `to:` (e.g., `etl.task :extract, 'task0', to: 'task1'`).
+   * **Auto-Connect**: When `to:` is omitted, tasks are automatically connected sequentially in the exact order they are declared (`task_1 -> task_2 -> ... -> task_n`), regardless of task types (e.g., supporting direct `extract -> load`).
+   * **Fan-In (Multiplexing)**: Multiple upstream tasks declare the same downstream target in `to:`, and the engine routes all items into that downstream task's unified input channel.
+   * **Fan-Out (Branching & Routing)**: A task declares multiple targets via an array `to: ['target_a', 'target_b']`. Inside the task block, items are routed specifically via `task.send(data, to: 'target_a')` or broadcast to all downstream targets via `task.send(data)`.
+3. **Ahead-of-Time DAG Resolution**:
+   * All network channels, buffers, and routing tables are wired and validated ahead of time prior to starting task workers, eliminating runtime connection reconfiguration.
+
+#### Consequences
+* **Positive**:
+  * Task logic can be written independently of pipeline wiring; authors must manage external dependencies.
+  * Pipeline authoring is concise and declarative, eliminating boilerplate connection blocks.
+  * Ahead-of-time DAG resolution detects cycles, missing targets, or configuration errors before any task starts executing.
+* **Negative / Trade-offs**:
+  * Dynamically altering pipeline topology at runtime during execution is not supported.
+
+---
+
+### 3.8 Decision 8: Transparent Message Wrapping (`Rettle::Message`)
+
+> [!NOTE]
+> Detailed architectural decisions for message encapsulation, multi-hop lineage, lifecycle propagation, and collision resolution are consolidated in [Message Subsystem ADR (`docs/message/adr.md`)](../message/adr.md).
+
+#### Context
+In complex DAG pipelines—particularly those involving multiplexed fan-in or multi-target fan-out—downstream tasks often need to determine the origin of incoming data items (e.g., which source task emitted the record). Previously, users had to manually wrap payloads into custom hashes or metadata containers, which created boilerplate and broke downstream method access expectations.
+
+#### Decision
+1. **Transparent Delegation**:
+   * Senders continue passing raw domain objects or hashes to `task.send(data)`.
+   * The network layer automatically encapsulates each item in a `Rettle::Message` object implemented using Ruby's delegator pattern (`SimpleDelegator`).
+2. **Seamless Receiver Ergonomics**:
+   * Downstream consumers in `task.each_recv do |data|` access the payload directly through transparent method delegation (e.g., `data[:key]`, `data.id`).
+   * Metadata methods provided by the wrapper are accessible without unwrapping:
+     * `data.from`: The string name of the upstream task that sent the item.
+     * `data.raw`: The underlying unwrapped raw payload object.
+
+#### Consequences
+* **Positive**:
+  * Complete provenance tracking across all pipeline stages without requiring manual user wrapping or boilerplate.
+  * Fully backwards-compatible with existing downstream code expecting direct payload method calls.
+* **Negative / Trade-offs**:
+  * Minor memory allocation overhead for delegator wrapper instances.
+  * If the underlying payload object defines `.from` or `.raw`, the wrapper's methods will shadow them; consumers can access `data.raw` to interact directly with the unwrapped payload if necessary.
+
+---
+
+### 3.9 Decision 9: Task Worker Pools & Automatic Load Balancing (Competing Consumers)
+
+#### Context
+In high-throughput ETL pipelines, individual tasks—such as CPU-intensive parsing, decompression, or third-party API enrichment—often become execution bottlenecks. Previously, scaling such stages required pipeline authors to manually declare duplicate tasks (e.g., `task_1`, `task_2`, ..., `task_n`) and manually partition items across them, creating excessive boilerplate, brittle wiring, and poor load balancing when item processing times fluctuated.
+
+#### Decision
+1. **Task Worker Pools via `workers:`**:
+   * Allow any task definition to specify concurrent workers via `workers: N` (or `workers: :cpu` based on available CPU cores), defaulting to `workers: 1`:
+     ```ruby
+     etl.task :transform, 'parse_items', workers: 4, to: 'load_data' do |task|
+       task.each_recv do |item|
+         task.send(heavy_transform(item))
+       end
+     end
+     ```
+   * The runtime spawns N concurrent worker execution contexts (threads or processes) running the identical task block.
+2. **Competing Consumers (Work-Stealing)**:
+   * All workers of a given task share the same inbound bounded channel. Workers concurrently pull incoming items on demand, naturally balancing workload across fast and slow items.
+   * **1:N Distribution**: A single upstream task sends items to a downstream task with N workers; workers compete for incoming items.
+   * **N:M Processing**: N upstream workers concurrently send to a downstream task with M workers.
+   * **N:1 Aggregation**: N upstream workers send items to a single downstream task (e.g., a database loader), which receives all records without lock contention or custom merging.
+3. **Transparent Senders & Coordinated EOF**:
+   * Senders remain completely agnostic to downstream worker counts, calling simply `task.send(data)`.
+   * For an upstream task with N workers, the engine transmits an EOF signal to downstream channels only after all N upstream workers have completed.
+   * When downstream workers consume the EOF marker and drain remaining buffer items, all M workers terminate cleanly.
+
+#### Consequences
+* **Positive**:
+  * Trivial horizontal scalability for bottleneck tasks with a single configuration parameter (`workers:`).
+  * Dynamic, automatic load balancing without manual partitioning or routing algorithms.
+  * Unifies 1:N dispatching, N:M processing, and N:1 aggregation under a single consistent abstraction.
+* **Negative / Trade-offs**:
+  * Processing order across parallel workers is non-deterministic (inherent to concurrent queue consumption).
+  * Additional thread/process resources are allocated per worker.
 
 ---
 
 ## 4. References
 
-* **Requirements**: [docs/task/prd.md](prd.md)
+* **Subsystem Requirements**: [docs/task/prd.md](prd.md)
+* **Framework Architecture Decisions**: [docs/adr.md](../adr.md) (ADR-005, ADR-006, ADR-007)
 * **Implementation**:
-  * `lib/rettle/task.rb` (Task lifecycle and abstraction)
+  * `lib/rettle/task.rb` (Task lifecycle, execution, and worker management)
   * `lib/rettle/task_common.rb`, `lib/rettle/task_extract.rb`, `lib/rettle/task_transform.rb`, `lib/rettle/task_load.rb`
-  * `lib/rettle/network.rb` (Channel abstractions and backpressure)
+  * `lib/rettle/network.rb` (Channel abstractions, message wrapping, and backpressure)
