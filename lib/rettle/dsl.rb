@@ -8,7 +8,7 @@ class Rettle
     UndefinedTaskError = Class.new(ArgumentError)
     CyclicDependencyError = Class.new(ArgumentError)
     DisconnectedGraphError = Class.new(ArgumentError)
-    Definition = Struct.new(:type, :name, :targets, :workers, :params, :block, keyword_init: true)
+    Definition = Struct.new(:type, :name, :targets, :workers, :params, :block, :result, keyword_init: true)
 
     class Builder
       def initialize
@@ -22,7 +22,9 @@ class Rettle
         raise ArgumentError, "invalid task type: #{type}" unless %i[extract transform load].include?(type)
         workers = Etc.nprocessors if workers == :cpu
         raise ArgumentError, "workers must be positive" unless workers.is_a?(Integer) && workers.positive?
-        @definitions << Definition.new(type: type, name: name.dup.freeze, targets: to.nil? ? nil : Array(to).map { |target| target.to_s.dup.freeze }.uniq, workers: workers, params: Marshal.load(Marshal.dump(params)), block: block)
+        result = TaskResult.new
+        @definitions << Definition.new(result: result, type: type, name: name.dup.freeze, targets: to.nil? ? nil : Array(to).map { |target| target.to_s.dup.freeze }.uniq, workers: workers, params: Marshal.load(Marshal.dump(params)), block: block)
+        result
       end
 
       def compile

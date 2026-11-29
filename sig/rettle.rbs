@@ -1,9 +1,8 @@
 class Rettle
   VERSION: String
   def initialize: () -> void
-  def task: (Symbol, String | Symbol, ?to: String | Symbol | Array[String | Symbol] | nil, ?workers: Integer | Symbol, ?params: Hash[untyped, untyped]) ?{ (Task) -> void } -> untyped
-  def run: (?network: Symbol, ?queue_size: Integer, ?logger: untyped, ?reporter: untyped, ?context: Hash[untyped, untyped]) -> Array[untyped]
-  def results: () -> Array[untyped]
+  def task: (Symbol, String | Symbol, ?to: String | Symbol | Array[String | Symbol] | nil, ?workers: Integer | Symbol, ?params: Hash[untyped, untyped]) ?{ (Task) -> untyped } -> TaskResult
+  def run: (?network: Symbol, ?queue_size: Integer, ?logger: untyped, ?reporter: untyped, ?context: Hash[untyped, untyped]) -> nil
   def on_start: () { (Hash[Symbol, untyped]) -> void } -> Rettle
   def on_finish: () { (Hash[Symbol, untyped]) -> void } -> Rettle
   def on_error: () { (Hash[Symbol, untyped]) -> void } -> Rettle
@@ -14,12 +13,15 @@ class Rettle
   end
 
 
+  class TaskResult
+    def values: () -> Array[untyped]
+  end
+
   class Pipeline
-    attr_reader results: Array[untyped]
     def on_start: () { (Hash[Symbol, untyped]) -> void } -> Pipeline
     def on_finish: () { (Hash[Symbol, untyped]) -> void } -> Pipeline
     def on_error: () { (Hash[Symbol, untyped]) -> void } -> Pipeline
-    def run: (?network: Symbol, ?queue_size: Integer, ?logger: untyped, ?reporter: untyped, ?context: Hash[untyped, untyped]) -> Array[untyped]
+    def run: (?network: Symbol, ?queue_size: Integer, ?logger: untyped, ?reporter: untyped, ?context: Hash[untyped, untyped]) -> nil
   end
 
   module DSL
@@ -33,7 +35,7 @@ class Rettle
     end
 
     class Builder
-      def task: (Symbol type, String | Symbol name, ?to: String | Symbol | Array[String | Symbol] | nil, ?workers: Integer | Symbol, ?params: Hash[untyped, untyped]) ?{ (Task) -> void } -> untyped
+      def task: (Symbol type, String | Symbol name, ?to: String | Symbol | Array[String | Symbol] | nil, ?workers: Integer | Symbol, ?params: Hash[untyped, untyped]) ?{ (Task) -> untyped } -> TaskResult
     end
   end
 
@@ -54,7 +56,7 @@ class Rettle
     def metrics: () -> Hash[untyped, untyped]
     def each_recv: () ?{ (Message) -> void } -> untyped
     def send: (untyped data, ?to: String | Symbol | nil, ?origin: String | Symbol | nil, ?metadata: Hash[untyped, untyped] | nil) -> untyped
-    def emit: (untyped data) -> untyped
+    def emit: (untyped data) -> nil
     def report: (?Hash[untyped, untyped], **untyped) -> untyped
     def logger: (*untyped, **untyped) ?{ () -> untyped } -> untyped
   end

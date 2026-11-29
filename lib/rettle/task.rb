@@ -20,7 +20,6 @@ class Rettle
       @runtime_metrics = {}
       @params = Marshal.load(Marshal.dump(params))
       freeze_params(@params) if pipeline
-      @result_network = Network.new(type: network) unless pipeline
       @type = type
       @name = name
       @watchdog_fd = watchdog_fd
@@ -34,7 +33,7 @@ class Rettle
       class_name = Object.const_get("::Rettle::TaskCommon")
       extend class_name
     end
-    attr_reader :name, :network, :error, :params, :result_network
+    attr_reader :name, :network, :error, :params
     attr_accessor :proc
     def metrics
       @metrics.merge(@runtime_metrics)
@@ -88,10 +87,10 @@ class Rettle
       overall[:max] = [overall[:max], end_to_end].compact.max
     end
 
-    def configure_pipeline(input, outputs, results, result_lock, transport:)
+    def configure_pipeline(input, outputs, transport:, emit:)
       @pipeline_input, @pipeline_outputs = input, outputs
-      @pipeline_results, @pipeline_result_lock = results, result_lock
       @pipeline_transport = transport
+      @pipeline_emit = emit
     end
 
     def send(data, to: nil, origin: nil, metadata: nil)
@@ -121,11 +120,9 @@ class Rettle
     end
 
     def emit(data)
-      if @pipeline_results
-        snapshot = Marshal.load(Marshal.dump(data))
-        return @pipeline_result_lock.synchronize { @pipeline_results << snapshot }
-      end
-      @result_network.write([Marshal.dump(data)])
+      raise "task result collection is unavailable" unless @pipeline_emit
+      @pipeline_emit.call(Marshal.load(Marshal.dump(data)))
+      nil
     end
 
     def report(metrics = {}, **metadata)

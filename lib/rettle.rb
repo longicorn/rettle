@@ -6,6 +6,7 @@ require_relative "rettle/reporter"
 require_relative "rettle/version"
 require_relative "rettle/message"
 require_relative "rettle/task"
+require_relative "rettle/task_result"
 require_relative "rettle/pipeline"
 require_relative "rettle/dsl"
 
@@ -45,10 +46,6 @@ class Rettle
       end
     end
     pipeline.run(**options)
-  end
-
-  def results
-    @pipeline_lock.synchronize { @pipeline ? @pipeline.results : [] }
   end
 
   %i[start finish error].each do |event|

@@ -2,11 +2,9 @@
 
 class Rettle
   class Pipeline
-    attr_reader :results
 
     def initialize(definitions)
       @definitions = definitions
-      @results = []
       @run_lock = Mutex.new
       @hooks = { start: [], finish: [], error: [] }
       @hooks_lock = Mutex.new
@@ -15,6 +13,7 @@ class Rettle
     def run(**options)
       raise ThreadError, "pipeline is already running" unless @run_lock.try_lock
       begin
+        @definitions.each { |definition| definition.result.begin_run }
         execute(**options)
       ensure
         @run_lock.unlock
@@ -87,8 +86,8 @@ class Rettle
       events = Queue.new
       gate = Queue.new
       ready = Queue.new
-      @results = []
-      result_lock = Mutex.new
+      emitted = @definitions.to_h { |definition| [definition.name, []] }
+      emitted_lock = Mutex.new
       threads = []
       pools = @definitions.to_h do |definition|
         [definition.name, { remaining: definition.workers, started: Time.now,
@@ -102,7 +101,7 @@ class Rettle
           log.call(:debug) { "[Rettle] Starting worker ##{index} for #{definition.type}:#{definition.name}" }
           worker = Task.new(type: definition.type, name: definition.name, params: definition.params,
                             watchdog_fd: nil, logger: logger, network: :queue, worker_index: index, pipeline: true)
-          worker.configure_pipeline(channels[definition.name], definition.targets.to_h { |name| [name, channels[name]] }, @results, result_lock, transport: network)
+          worker.configure_pipeline(channels[definition.name], definition.targets.to_h { |name| [name, channels[name]] }, transport: network, emit: ->(data) { emitted_lock.synchronize { emitted.fetch(definition.name) << data } })
           threads << Thread.new do
             begin
             ready << true
@@ -194,10 +193,11 @@ class Rettle
       end
       threads.each(&:join)
       raise first_error if first_error
+      @definitions.each { |definition| definition.result.publish(emitted.fetch(definition.name)) }
       log.call(:info) { "[Rettle] Pipeline completed (#{execution_id})" }
       dispatch.call(:report_pipeline_finish, execution_id, :success)
       notify.call(:finish, { scope: :pipeline, execution_id: execution_id, status: :success })
-      @results
+      nil
     rescue Exception => e
       if execution_id
         log&.call(:error) { "[Rettle] Pipeline failed (#{execution_id}): #{e.class}: #{e.message}" }
