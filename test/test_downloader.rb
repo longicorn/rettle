@@ -3,6 +3,7 @@ require 'tmpdir'
 require 'socket'
 require 'stringio'
 require 'rettle/task'
+require 'rettle'
 
 class DownloaderTest < Minitest::Test
   def task
@@ -46,6 +47,32 @@ class DownloaderTest < Minitest::Test
         assert t.download_metadata[:cached]
         assert_equal 'hello', File.binread(files.first)
         assert_match(/If-None-Match: "v1"/i, requests.last)
+      end
+    end
+  end
+
+  def test_declarative_download_routes_data_and_reports_provenance
+    response = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+    reporter = Class.new(Rettle::Reporter::Base) do
+      attr_reader :finished
+      def initialize; @finished = {}; end
+      def report_task_finish(_id, name, _status, _time, _duration, metrics:, error: nil)
+        @finished[name] = metrics
+      end
+    end.new
+    server([response]) do |base, _requests|
+      Dir.mktmpdir do |root|
+        pipeline = build_pipeline do |e|
+          e.task(:extract, :source, params: { url: "#{base}/file", dir: File.join(root, 'output') }) do |task|
+            task.download(url: task.params[:url], dir: task.params[:dir]).each { |path| task.send(File.read(path)) }
+          end
+          e.task(:load, :sink) { |task| task.each_recv { |message| task.emit([message.raw, message.from]) } }
+        end
+        assert_equal [['hello', 'source']], pipeline.run(reporter: reporter)
+        evidence = reporter.finished.fetch('source').fetch(:worker_metrics).fetch(0).fetch(:downloads).first
+        assert_equal "#{base}/file", evidence[:url]
+        assert_equal Digest::SHA256.hexdigest('hello'), evidence[:sha256]
+        assert_equal '"v1"', evidence[:etag]
       end
     end
   end
