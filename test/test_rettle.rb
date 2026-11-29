@@ -10,25 +10,23 @@ class TestRettle < Minitest::Test
         refute_respond_to task, :export
         task.send('item')
       end
-      etl.task(:load, 'load') { |task| task.each_recv { |item| task.emit(item.raw) } }
+      @load = etl.task(:load, 'load') { |task| task.each_recv { |item| task.emit(item.raw) } }
     end
     Timeout.timeout(3) { pipeline.run }
-    assert_equal ['item'], pipeline.results
+    assert_equal ['item'], @load.values
   end
 
   def test_params_and_results_with_both_transports
     [:queue, :pipe].each do |transport|
       params = { values: [1, 2] }
       pipeline = build_pipeline do |etl|
-        etl.task(:extract, 'source', params: params) do |task|
-          300.times { |i| task.emit(i) }
-          task.emit(nil)
-          task.emit(task.params)
+        @source = etl.task(:extract, 'source', params: params) do |task|
+          (0...300).each { |i| task.emit(i) }; task.emit(nil); task.emit(task.params)
         end
       end
       Timeout.timeout(5) { pipeline.run(network: transport) }
       assert_equal [1, 2], params[:values]
-      assert_equal (0...300).to_a + [nil, { values: [1, 2] }], pipeline.results
+      assert_equal (0...300).to_a + [nil, { values: [1, 2] }], @source.values
     end
   end
 

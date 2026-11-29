@@ -31,8 +31,9 @@ class ReporterTest < Minitest::Test
     config = Rettle.configuration
     old_model, old_reporter = config.report_model, config.reporter
     config.report_model, config.reporter = Model, nil
-    pipeline = build_pipeline { |e| e.task(:extract, :source) { |t| t.emit(1) } }
-    2.times { assert_equal [1], pipeline.run(logger: @logger) }
+    result = nil
+    pipeline = build_pipeline { |e| result = e.task(:extract, :source) { |t| t.emit(1) } }
+    2.times { pipeline.run(logger: @logger); assert_equal [1], result.values }
     threads = []
     threads << Model.writer_threads.pop until Model.writer_threads.empty?
     assert_operator threads.size, :>=, 2

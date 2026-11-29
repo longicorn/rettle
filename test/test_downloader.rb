@@ -66,9 +66,10 @@ class DownloaderTest < Minitest::Test
           e.task(:extract, :source, params: { url: "#{base}/file", dir: File.join(root, 'output') }) do |task|
             task.download(url: task.params[:url], dir: task.params[:dir]).each { |path| task.send(File.read(path)) }
           end
-          e.task(:load, :sink) { |task| task.each_recv { |message| task.emit([message.raw, message.from]) } }
+          @sink = e.task(:load, :sink) { |task| task.each_recv { |message| task.emit([message.raw, message.from]) } }
         end
-        assert_equal [['hello', 'source']], pipeline.run(reporter: reporter)
+        pipeline.run(reporter: reporter)
+        assert_equal [['hello', 'source']], @sink.values
         evidence = reporter.finished.fetch('source').fetch(:worker_metrics).fetch(0).fetch(:downloads).first
         assert_equal "#{base}/file", evidence[:url]
         assert_equal Digest::SHA256.hexdigest('hello'), evidence[:sha256]

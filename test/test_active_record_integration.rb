@@ -34,9 +34,10 @@ class ActiveRecordIntegrationTest < Minitest::Test
       reporter = Rettle::Reporter::ActiveRecordReporter.new(model, async: true, logger: Logger.new(StringIO.new))
       pipeline = build_pipeline do |e|
         e.task(:extract, :source) { |task| task.send(1); task.send(2) }
-        e.task(:load, :sink, workers: 2) { |task| task.each_recv { |message| task.emit(message.raw) } }
+        @sink = e.task(:load, :sink, workers: 2) { |task| task.each_recv { |message| task.emit(message.raw) } }
       end
-      assert_equal [1, 2], pipeline.run(reporter: reporter, logger: Logger.new(StringIO.new)).sort
+      pipeline.run(reporter: reporter, logger: Logger.new(StringIO.new))
+      assert_equal [1, 2], @sink.valuess.sort
       assert_equal 1, model.where(event: 'pipeline_finish', status: 'success').count
       metrics = model.find_by!(event: 'task_finish', task_name: 'sink').metrics
       assert_equal 2, metrics.fetch('transit').fetch('count')

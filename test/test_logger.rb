@@ -10,13 +10,12 @@ class LoggerTest < Minitest::Test
     local = Logger.new(local_io, level: Logger::INFO)
     pipeline = build_pipeline do |etl|
       etl.task(:extract, 'source') do |task|
-      task.logger.debug { task.emit('debug evaluated'); 'hidden' }
+      task.logger.debug { raise 'debug evaluated' }
       task.logger('hello')
       task.logger.warn('warning')
       end
     end
     pipeline.run(logger: local)
-    assert_empty pipeline.results
     assert_includes local_io.string, '[Rettle][extract:source#0] hello'
     assert_includes local_io.string, '[Rettle][extract:source#0] warning'
     assert_empty global_io.string
