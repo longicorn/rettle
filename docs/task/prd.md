@@ -64,14 +64,14 @@ Task-to-task communication is mediated by the `Rettle::Network` abstraction, pro
   * Upstream senders push items to downstream task channels without knowing downstream worker counts.
   * Downstream workers concurrently pull items from the shared channel using competing consumers (work-stealing), automatically balancing the workload.
   * Supports arbitrary worker topologies: `1:N` distribution, `N:M` processing, and `N:1` aggregation.
-  * End-of-stream (EOF / `nil`) propagation is synchronized across worker pools: a downstream channel receives an EOF signal only when all upstream workers connected to that channel have completed.
+  * End-of-stream (EOF / `nil`) propagation is synchronized across worker pools: a downstream channel receives an EOF signal only when all upstream workers connected to that channel have completed successfully. If any upstream worker fails or aborts, EOF is withheld and downstream tasks are prevented from treating partial streams as complete.
 
 ### 2.3 Execution, Supervision & Error Propagation
 * **Concurrency Mechanism**: Each task worker runs in an independent Ruby `Thread` (or execution context) managed by the task supervisor.
 * **Lifecycle Delegation**: `Task` manages worker thread lifecycles (`run`, `join`, `kill`).
-* **Watchdog Supervision & Fail-Fast Propagation**: An IPC watchdog pipe (`@watchdog_fd`) monitors task health across all workers. If any worker encounters an unhandled exception:
-  1. The worker alerts the supervisor via the watchdog pipe and holds the exception.
-  2. The supervisor halts all other tasks and workers in the pipeline cleanly.
+* **Supervision & Fail-Fast Propagation**: The supervisor monitors worker events (and supports IPC watchdog notification for multi-process environments). If any worker encounters an unhandled exception:
+  1. The worker reports the failure event to the supervisor and retains the exception.
+  2. The supervisor cancels active channels and halts all other tasks and workers in the pipeline immediately, ensuring downstream workers do not proceed to post-stream logic or consume partial streams as normal EOF.
   3. The supervisor re-raises the original exception to the caller (`Rettle#run` / `run!`).
   4. The library never calls `exit`, allowing enclosing job runners (ActiveJob, Rake, test suites) to retry, log, or alert normally.
 
@@ -139,7 +139,7 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
   * When a single downstream task exists, `task.send(data)` writes to that channel.
   * When multiple downstream targets exist (fan-out), `task.send(data, to: 'target')` routes to the specified target, and `task.send(data)` broadcasts to all downstream channels.
   * Extract tasks have no inbound channel.
-* **FR-6**: Ahead-of-time DAG channel resolution must automatically create and manage communication channels and guarantee clean channel closure upon upstream task completion even if exceptions occur.
+* **FR-6**: Ahead-of-time DAG channel resolution must automatically create and manage communication channels. Upon successful completion of upstream tasks, downstream channels must be closed cleanly to deliver EOF. Upon upstream failure, channels must be cancelled or aborted rather than delivering normal EOF, ensuring downstream consumers do not misinterpret stream truncation as successful completion.
 
 ### 4.3 Task Helpers
 * **FR-7 (Extract - Downloader Robustness & Streaming)**:
@@ -159,7 +159,7 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
 
 ### 4.4 Supervision & Lifecycle
 * **FR-12**: Must support concurrent task and worker startup (`run`), synchronous waiting (`join`), and termination (`kill`).
-* **FR-13 (Error Handling & Propagation)**: Must alert the supervisor watchdog immediately upon unhandled exceptions within any task execution thread/worker, cleanly terminate peer tasks, and re-raise the initial exception to the caller without invoking `Kernel.exit`.
+* **FR-13 (Error Handling & Propagation)**: Must alert the supervisor immediately upon unhandled exceptions within any task execution thread/worker, cancel active channels, cleanly terminate peer tasks before they can execute post-stream processing on partial inputs, and re-raise the initial exception to the caller without invoking `Kernel.exit`.
 * **FR-14 (Observability & Lifecycle Hooks)**: Must provide hooks for pipeline and task events (`on_start`, `on_finish`, `on_error`) and support item processed counters.
 * **FR-15 (Configuration & Error Hierarchy)**: Must allow configuring logger instances (e.g., `Rails.logger`), queue buffer size (`queue_size`), and provide standardized exceptions under `Rettle::Error` (e.g., `Rettle::UndefinedError`).
 
@@ -169,7 +169,7 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
 * **FR-18 (Explicit Communication)**: Provide streaming channels for task data exchange; authors manage shared state safely.
 
 ### 4.6 Concurrency Scaling & Declarative Topology
-* **FR-19 (Task Worker Pools)**: Must support `workers: N` (or `workers: :cpu`) on task definitions, spawning N concurrent worker threads that consume from the task's shared inbound channel (competing consumers). Must coordinate EOF signals across worker topologies (`1:N`, `N:M`, `N:1`), ensuring downstream channels close only after all contributing workers complete.
+* **FR-19 (Task Worker Pools)**: Must support `workers: N` (or `workers: :cpu`) on task definitions, spawning N concurrent worker threads that consume from the task's shared inbound channel (competing consumers). Must coordinate EOF signals across worker topologies (`1:N`, `N:M`, `N:1`), ensuring downstream channels close with EOF only after all contributing workers complete successfully. If any contributing worker fails, EOF must not be delivered.
 * **FR-20 (Declarative Topology & Auto-Connect)**:
   * Must support declaring downstream connections via `to:` (single target or array of targets).
   * When `to:` is omitted, must automatically connect tasks in the exact sequential order they are defined (`task_1 -> task_2 -> ... -> task_n`), regardless of task types.
@@ -188,7 +188,8 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
 * **Process-Global State Hygiene (Thread-Safety)**: Task helpers must never call `Dir.chdir` or mutate global process state. All path operations must be explicit and safe for concurrent execution in multi-threaded environments (e.g., Solid Queue workers).
 * **External State and Execution Backends**: Ruby code may access shared state. Authors must assess synchronization and backend-specific behavior; identical behavior across backends is not guaranteed.
 * **Library Discipline**: Rettle must behave strictly as an embeddable library. Failures must propagate as standard Ruby exceptions rather than halting the Ruby VM via `exit`.
-* **Fail-Fast Termination**: The failure of an individual task or worker must not leave the pipeline in a hung or zombie state; the watchdog mechanism must guarantee termination of peer task threads and propagation of the task exception to the caller.
+* **Fail-Fast Termination**: The failure of an individual task or worker must not leave the pipeline in a hung or zombie state; the supervisor monitoring mechanism must guarantee cancellation of peer channels, termination of peer task threads, and propagation of the task exception to the caller.
+* **External Side-Effects and Consistency**: Side-effects already committed by tasks prior to failure cannot be rolled back by the framework. Fail-fast termination guarantees that downstream tasks do not execute subsequent batch cleanup or post-stream actions on truncated streams.
 * **Idempotent Resource Cleanup**: Network channels and intermediate files (such as download working directories) must support safe, idempotent cleanup.
 
 ### 5.3 Maintainability & Compatibility

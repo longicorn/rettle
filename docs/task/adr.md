@@ -31,13 +31,13 @@ In defining and refining the `Rettle::Task` subsystem, we must address key archi
 | :--- | :--- | :--- |
 | **Execution Model** | Abstract Processing Unit with Pluggable Backend (Current: `Thread`) | Decouples task logic from concurrency; leaves future `fork` and `Ractor` execution for separate design, including its interaction with Network. |
 | **Data Flow & Backpressure** | Bounded Channel via `Rettle::Network` (`SizedQueue` / `IO.pipe`) | Enforces backpressure naturally by blocking upstream senders; prevents out-of-memory errors on high-throughput streams. |
-| **Pipeline Supervision & Errors** | Fail-Fast IPC Watchdog Pipe with Re-raised Exceptions | Immediate abort of peer tasks upon failure and propagation of the original exception to caller without invoking `Kernel.exit`. |
+| **Pipeline Supervision & Errors** | Fail-Fast Supervision with Channel Cancellation & Re-raised Exceptions | Immediate cancellation of active channels and abort of peer tasks upon failure, followed by propagation of the original exception to caller without invoking `Kernel.exit`. |
 | **Thread Safety & State Hygiene** | Complete Elimination of `Dir.chdir` and Class Mutation | Avoids process-global race conditions in multi-threaded workers (Solid Queue); attaches helpers via instance `extend`. |
 | **Downloader & Ingestion** | Chunked Disk Streaming with Redirects, Retries & Conditional Cache | Prevents OOM crashes on multi-gigabyte downloads; handles network flakiness; skips redundant processing via 304 Not Modified. |
 | **Parameters & Result Collection** | Explicit Parameter Injection & Per-Task Emission | Provides explicit data flow; authors remain responsible for shared state and backend-specific behavior. |
 | **Task Isolation & Topology** | Task Parameter (`task`) & Declarative `to:` Option | Enables explicit data flow and topology; authors avoid outer dependencies. |
 | **Message Encapsulation** | Transparent `Rettle::Message` via Delegator Pattern | Provides seamless access to payload methods while transparently exposing metadata (`.from`, `.raw`) without breaking consumer contracts. |
-| **Task Worker Pools & Concurrency** | Competing Consumers (`workers: N`) on Shared Channels | Enables trivial horizontal scaling for bottleneck tasks; automatically balances workloads across workers (work-stealing) with coordinated EOF termination. |
+| **Task Worker Pools & Concurrency** | Competing Consumers (`workers: N`) on Shared Channels | Enables trivial horizontal scaling for bottleneck tasks; automatically balances workloads across workers (work-stealing) with coordinated EOF termination upon successful completion. |
 
 ---
 
@@ -76,7 +76,7 @@ All inter-task communication is abstracted through the `Rettle::Network` channel
 1. **Bounded Buffer**: By default, in-memory channels utilize Ruby's `SizedQueue` with a fixed buffer size (`QUEUE_SIZE = 256`, configurable).
 2. **Automatic Backpressure**: When a downstream queue reaches capacity, the destination task's `Task#send` call blocks automatically until space becomes available.
 3. **IPC Channel Support**: For scenarios spanning process boundaries or file-descriptor-based communication, `Network` provides an alternative `:pipe` mode using Unix `IO.pipe` with hex-encoded `Marshal` serialization.
-4. **Lifecycle Signaling**: Upstream tasks signal stream completion by closing downstream network channels upon exiting their execution block, which delivers an explicit end-of-stream signal (`nil`) to downstream `Task#each_recv` iterators.
+4. **Lifecycle Signaling**: Upstream tasks signal stream completion by closing downstream network channels upon successfully completing their execution block, which delivers an explicit end-of-stream signal (`nil`) to downstream `Task#each_recv` iterators. When an upstream task exits with an exception, EOF is withheld and downstream channels are cancelled/aborted to prevent downstream consumers from treating truncated input as successful completion.
 
 #### Consequences
 * **Positive**:
@@ -88,24 +88,26 @@ All inter-task communication is abstracted through the `Rettle::Network` channel
 
 ---
 
-### 3.3 Decision 3: Fail-Fast Supervision via IPC Watchdog Pipe with Library Exception Propagation
+### 3.3 Decision 3: Fail-Fast Supervision with Channel Cancellation and Library Exception Propagation
 
 #### Context
-In a distributed or concurrent ETL pipeline, if an individual task fails while peer tasks continue running, downstream tasks may receive partial data, or upstream tasks may run indefinitely, leaving external data stores in an inconsistent state. Furthermore, when Rettle is embedded inside application background workers (such as ActiveJob or Solid Queue), terminating via `exit` kills the entire worker process and prevents retry mechanisms or error tracking from functioning.
+In a distributed or concurrent ETL pipeline, if an individual task fails while peer tasks continue running, downstream tasks may receive partial data and proceed to post-stream processing (such as batch cleanup, metric generation, or logical deletion sweeps) under the false assumption that all data was received. While the framework cannot roll back external side-effects already committed by tasks prior to failure, it must ensure fail-fast cancellation so that downstream tasks do not act upon partial streams as if they were complete. Furthermore, when Rettle is embedded inside application background workers (such as ActiveJob or Solid Queue), terminating via `exit` kills the entire worker process and prevents retry mechanisms or error tracking from functioning.
 
 #### Decision
-Rettle implements a fail-fast supervision model mediated by an IPC watchdog pipe with full exception propagation:
-1. **Watchdog File Descriptor**: A dedicated IPC pipe (`@watchdog_fd`) is passed to all tasks upon pipeline initialization.
-2. **Immediate Alerting**: When an unhandled exception occurs inside any task's execution block, the task catches the error, writes an alert flag (`"1"`) to the watchdog pipe, and retains the exception instance.
-3. **Fail-Fast Termination & Re-raising**: The main supervisor monitors the watchdog pipe. Upon receiving an alert signal, it immediately halts peer tasks (killing active threads/processes) and re-raises the original exception to the caller of `Rettle#run` / `run!`.
+Rettle implements a fail-fast supervision model with channel cancellation and full exception propagation:
+1. **Supervisor Monitoring & Event Signaling**: The pipeline supervisor monitors worker execution and events (supporting IPC watchdog pipe alerting when running in multi-process environments).
+2. **Immediate Alerting & Channel Cancellation**: When an unhandled exception occurs inside any task's execution block, the failure is reported to the supervisor, and active network channels are cancelled (`close_reader`/abort) so that downstream readers immediately observe the abort rather than receiving a normal EOF (`nil`).
+3. **Fail-Fast Termination & Re-raising**: The main supervisor immediately halts peer tasks (killing active worker threads/processes) and re-raises the original exception to the caller of `Rettle#run` / `run!`.
 4. **No Library `exit`**: The library avoids invoking `Kernel.exit`, behaving as a well-disciplined Ruby library that yields failure control to the enclosing application.
+5. **Non-Transactional External State Boundary**: While fail-fast cancellation guarantees that downstream tasks do not run post-processing sweeps on truncated data, authors manage any external mutations performed before the abort.
 
 #### Consequences
 * **Positive**:
-  * Prevents corrupted or partial ETL runs from committing silent inconsistencies to external systems.
+  * Prevents downstream tasks from executing post-processing or sweeps on partial data when upstream producers fail.
   * Integrates seamlessly with Rails / ActiveJob retry policies, error monitoring (Sentry, Honeybadger), and test suites.
-  * Works uniformly across thread and process execution boundaries using standard Unix file descriptors.
+  * Provides a consistent supervision contract adaptable from current thread workers to future multi-process backends.
 * **Negative / Trade-offs**:
+  * Does not roll back external side-effects already performed prior to task failure; idempotency and compensation remain user responsibilities.
   * Does not support isolated in-flight task retry inside the running pipeline; a task failure aborts the pipeline run, delegating retry to the pipeline orchestration layer.
 
 ---
@@ -243,7 +245,7 @@ In high-throughput ETL pipelines, individual tasks—such as CPU-intensive parsi
    * **N:1 Aggregation**: N upstream workers send items to a single downstream task (e.g., a database loader), which receives all records without lock contention or custom merging.
 3. **Transparent Senders & Coordinated EOF**:
    * Senders remain completely agnostic to downstream worker counts, calling simply `task.send(data)`.
-   * For an upstream task with N workers, the engine transmits an EOF signal to downstream channels only after all N upstream workers have completed.
+   * For an upstream task with N workers, the engine transmits an EOF signal to downstream channels only after all N upstream workers have completed successfully. If any upstream worker fails, EOF is withheld and downstream channels are cancelled.
    * When downstream workers consume the EOF marker and drain remaining buffer items, all M workers terminate cleanly.
 
 #### Consequences

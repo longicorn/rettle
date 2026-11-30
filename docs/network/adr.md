@@ -18,9 +18,9 @@ This document records the architectural and design decisions established for the
 | **Channel Abstraction** | Transport-Agnostic Unified Channel (`read`, `write`, `close`, `close_reader`) | Decouples ETL task logic from underlying concurrency primitives (threads, pipes, sockets). |
 | **Transport Strategy** | Dual Transport: Bounded In-Memory Queue (`:queue`) and IPC Pipe (`:pipe`) | Provides an in-memory channel and a framed pipe transport; declarative sends snapshot messages. |
 | **Wire Protocol** | Length-Prefixed Hex-Encoded Marshal Serialization | Delimits stream messages cleanly over byte streams (`IO.pipe`) without framing collisions. |
-| **Lifecycle & EOF** | Coordinated EOF via Upstream Producer Reference Counting | Ensures channels remain open during fan-in and multi-worker execution until all writers complete. |
+| **Lifecycle & EOF** | Coordinated EOF via Upstream Producer Reference Counting | Ensures channels remain open during fan-in and multi-worker execution until all writers complete successfully, withholding EOF upon failure. |
 | **Validation & Errors** | Rejection of `nil` Writes, Dedicated `ClosedChannelError` & `ProtocolError` | Preserves `nil` strictly for EOF; isolates broken pipes and malformed framing safely. |
-| **Cancellation** | Explicit Reader Cancellation (`close_reader`) vs. Writer Closure (`close`) | Allows draining buffered items on normal termination while unblocking readers immediately on abort. |
+| **Cancellation** | Explicit Reader Cancellation (`close_reader`) vs. Writer Closure (`close`) | Allows draining buffered items on normal termination while unblocking readers immediately with an abort signal on failure. |
 | **Topology & Wiring** | Ahead-of-Time DAG Channel Wiring, Auto-Connect, and Multi-Target Routing | Resolves topology statically from `to:` declarations; supports fan-in multiplexing and fan-out dispatch. |
 | **Message Encapsulation** | Transparent `Rettle::Message` Envelope via `SimpleDelegator` | Preserves direct payload method access while providing source provenance (`.from`) and metadata (`.raw`). |
 | **Worker Pools** | Shared Inbound Channels with Competing Consumers (Work-Stealing) | Dynamically balances workloads across worker pools (`workers: N`) with coordinated EOF teardown. |
@@ -122,6 +122,7 @@ Accepted (Updated to supersede single-writer restriction)
 
 ### Context
 In streaming ETL pipelines, downstream tasks must terminate cleanly when upstream stages complete processing. Lingering worker threads or processes holding open file descriptors can cause deadlocks, resource exhaustion, or hanging pipelines.
+Conversely, if an upstream stage fails or aborts prematurely, downstream tasks must not observe a normal EOF marker (`nil`), which would cause them to mistakenly proceed to post-stream actions (e.g. deletion sweeps) on truncated input.
 
 Previously, Rettle enforced a strict Single Input Principle (one writer per channel) because multiple independent writers closing the same channel could trigger premature downstream EOF. With the adoption of ahead-of-time DAG resolution, fan-in multiplexing (ADR-005), and task worker pools (ADR-007), multiple upstream tasks and concurrent worker threads now frequently write into a single shared inbound channel.
 
@@ -130,18 +131,21 @@ Previously, Rettle enforced a strict Single Input Principle (one writer per chan
   1. **Reference Tracking**:
      * Each downstream inbound channel tracks the number of active upstream producers connected to it.
      * The count is initialized during pipeline resolution to the total number of connected upstream tasks (and their respective worker threads).
-  2. **Coordinated Closure**:
-     * When an upstream task or worker completes its execution block, it calls `close_producer` (or notifies completion to the channel).
+  2. **Coordinated Closure vs. Abort**:
+     * When an upstream task or worker completes its execution block successfully, it calls `close_producer` (or notifies completion to the channel).
      * The channel decrements its active producer counter.
-     * The physical writer endpoint (`SizedQueue#close` or `@fds[1].close`) is executed **only when the active producer count reaches zero**.
-  3. **Consumer Drainage & Termination**:
-     * Closing `:queue` unblocks all waiting consumer threads, which drain buffered items and receive `nil` (EOF).
-     * Closing `:pipe` write descriptor delivers `EOFError` to readers once all buffered bytes are consumed, returning `nil`.
-     * Downstream `Task#each_recv` iterators exit naturally upon receiving `nil`.
+     * The physical writer endpoint (`SizedQueue#close` or `@fds[1].close`) is executed **only when the active producer count reaches zero without error**.
+     * If any contributing upstream producer fails or encounters an unhandled exception, normal channel closure is aborted. Normal EOF is withheld, and downstream channels are cancelled.
+  3. **Consumer Drainage & Termination vs. Abort**:
+     * Closing `:queue` upon successful completion unblocks all waiting consumer threads, which drain buffered items and receive `nil` (EOF).
+     * Closing `:pipe` write descriptor upon successful completion delivers `EOFError` to readers once all buffered bytes are consumed, returning `nil`.
+     * Downstream `Task#each_recv` iterators exit naturally upon receiving `nil` only after successful upstream completion.
+     * Upon cancellation (`close_reader`), waiting readers are unblocked with an abort signal rather than a normal EOF, ensuring `Task#each_recv` does not exit cleanly into post-stream logic.
 
 ### Consequences
 * **Positive**:
   * Safely enables fan-in multiplexing and worker pool scaling without premature channel closure or data loss.
+  * Prevents partial-stream data from being interpreted as normal EOF by downstream tasks, eliminating risks of partial processing or erroneous post-stream cleanup.
   * Prevents pipeline hangs, orphaned threads, and leaked file descriptors.
   * No sentinel tokens (e.g., `:eof`) required in application data payloads.
 * **Negative**:
@@ -181,20 +185,22 @@ Channels must handle edge cases—such as attempts to write `nil`, broken pipes,
 Accepted
 
 ### Context
-During pipeline error handling or task aborts (e.g., when a watchdog alert is triggered), waiting consumer threads or reader processes must be unblocked immediately without waiting for upstream producers to finish writing. Conversely, normal completion requires allowing downstream consumers to drain buffered items.
+During pipeline error handling or task aborts (e.g., when an upstream worker encounters an exception), waiting consumer threads or reader processes must be unblocked immediately without waiting for upstream producers to finish writing, and without mistaking the unblock for a normal EOF (`nil`). Conversely, normal completion requires allowing downstream consumers to drain buffered items.
 
 ### Decision
 * Separate writer completion from reader cancellation:
-  1. `close`: Closes the transmission end of the channel. Buffered items remain available for reading until fully drained.
+  1. `close`: Closes the transmission end of the channel upon successful completion. Buffered items remain available for reading until fully drained, after which `nil` is delivered.
   2. `close_reader`: Closes the receiving end immediately:
-     * For `:pipe`, closes the read descriptor (`@fds[0]`), causing pending or subsequent `IO#read` operations to abort.
-     * For `:queue`, closes and unblocks waiting readers.
+     * For `:pipe`, closes the read descriptor (`@fds[0]`), causing pending or subsequent `IO#read` operations to abort immediately.
+     * For `:queue`, closes and unblocks waiting readers with an abort signal rather than delivering a normal EOF (`nil`).
+     * Readers unblocked by cancellation do not return `nil` to `Task#each_recv`, preventing the loop from exiting cleanly into subsequent post-stream actions.
   3. Writes attempted after either `close` or `close_reader` raise `Rettle::Network::ClosedChannelError`.
 
 ### Consequences
 * **Positive**:
   * Clean separation between normal EOF drainage and fail-fast task cancellation.
   * Enables the pipeline supervisor to unblock all consumer threads instantly upon fatal errors.
+  * Eliminates the risk of consumers misinterpreting cancellation as normal stream exhaustion.
 * **Negative**:
   * Senders writing into a cancelled channel must expect `ClosedChannelError`.
 
