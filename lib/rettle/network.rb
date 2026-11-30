@@ -7,10 +7,12 @@ class Rettle
     QUEUE_SIZE = 256
     ProtocolError = Class.new(Rettle::Error)
     ClosedChannelError = Class.new(Rettle::Error)
+    CancelledError = Class.new(Rettle::Error)
 
     def initialize(type: :queue, queue_size: QUEUE_SIZE)
       @type = type
       @queue_size = queue_size
+      @cancelled = false
       @read_lock = Mutex.new
       @write_lock = Mutex.new
       setup_channel
@@ -29,7 +31,10 @@ class Rettle
 
     def read
       return @read_lock.synchronize { read_pipe } if @type == :pipe
-      @channel.pop
+      raise CancelledError, "channel cancelled" if @cancelled
+      item = @channel.pop
+      raise CancelledError, "channel cancelled" if @cancelled
+      item
     end
 
     def pop
@@ -44,9 +49,11 @@ class Rettle
       case @type
       when :pipe
         fd = @channel[0]
+        raise CancelledError, "channel cancelled" if @cancelled
         return nil if fd.closed?
         header = fd.gets
         unless header
+          raise CancelledError, "channel cancelled" if @cancelled
           fd.close
           return nil
         end
@@ -68,6 +75,7 @@ class Rettle
       raise
     rescue IOError
       raise unless @channel[0].closed?
+      raise CancelledError, "channel cancelled" if @cancelled
       nil
     end
 
@@ -95,6 +103,7 @@ class Rettle
     end
 
     def close_reader
+      @cancelled = true
       case @type
       when :pipe
         @channel[0].close unless @channel[0].closed?

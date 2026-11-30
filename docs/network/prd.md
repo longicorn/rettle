@@ -41,14 +41,15 @@ While Rettle's current baseline uses thread workers and supports in-memory queue
   * Workers pull concurrently from the task's shared inbound channel (work-stealing) with automatic load balancing.
 * **Coordinated EOF & Lifecycle Management**:
   * Reference-counted upstream producer tracking for fan-in and worker pools.
-  * Stream EOF (`nil`) is delivered to downstream consumers only when *all* upstream producers connected to that channel have completed.
-  * Clean wake-up and teardown for all competing consumer threads upon channel closure.
+  * Stream EOF (`nil`) is delivered to downstream consumers only when *all* upstream producers connected to that channel have completed successfully. If any upstream producer fails or aborts, EOF is withheld and downstream channels are cancelled.
+  * Clean wake-up and teardown for all competing consumer threads upon channel closure or cancellation.
 * **Backpressure & Resource Safety**:
   * Strict channel bounds preventing unbounded buffer growth.
   * Deterministic descriptor and queue closure preventing deadlocks and memory leaks.
 * **Channel Contract & Error Handling**:
   * Rejection of `nil` writes (reserved for EOF).
   * Separation of writer closure (`close`) and reader cancellation (`close_reader`).
+  * Explicit reader cancellation semantics: readers on cancelled channels are unblocked and aborted rather than receiving normal EOF (`nil`), preventing downstream tasks from executing post-stream actions on partial streams.
   * Explicit error classes: `Rettle::Network::ClosedChannelError` and `Rettle::Network::ProtocolError`.
 
 ### 2.3 Out of Scope (Current Baseline)
@@ -199,19 +200,21 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
 1. **Producer Reference Counting**:
    * Each inbound channel maintains an active producer reference count initialized to the number of upstream writer tasks/workers connected to it.
 2. **Coordinated Channel Closure**:
-   * As each upstream task/worker completes its execution block, it notifies the downstream channel of writer completion.
+   * As each upstream task/worker completes its execution block successfully, it notifies the downstream channel of writer completion.
    * The downstream channel decrements its active producer counter.
-   * Only when the producer counter reaches zero does the channel execute its actual writer `close`.
-3. **Competing Consumer Termination**:
-   * For `:queue` transports, `SizedQueue#close` causes all waiting worker threads in the pool to receive `nil` once queued items are drained, allowing all $N$ worker threads to exit cleanly.
-   * For `:pipe` transports, closing the write file descriptor delivers `EOFError` to readers once buffered bytes are consumed, signaling `nil` to consumers.
+   * Only when the active producer counter reaches zero without failure does the channel execute its actual writer `close`.
+   * If any upstream producer fails or encounters an unhandled exception, normal channel closure is aborted. EOF is not delivered; instead, downstream channels are cancelled.
+3. **Competing Consumer Termination vs. Abort**:
+   * For `:queue` transports, successful `SizedQueue#close` causes waiting worker threads in the pool to receive `nil` once queued items are drained, allowing all $N$ worker threads to exit cleanly upon normal EOF.
+   * For `:pipe` transports, closing the write file descriptor upon successful completion delivers `EOFError` to readers once buffered bytes are consumed, signaling `nil` (EOF) to consumers.
+   * Upon cancellation (`close_reader`), waiting and subsequent reader operations are aborted immediately, preventing consumers from treating truncated input as successful completion.
 
 ### 4.7 Channel Contract, Validation & Error Handling
 
 * **Nil Rejection**: Passing `nil` to `write` raises `ArgumentError`. `nil` is strictly reserved as the internal stream termination (EOF) sentinel.
 * **Writer Closure vs. Reader Cancellation**:
-  * `close`: Closes the transmission end. Buffered messages remain readable until the buffer is exhausted.
-  * `close_reader`: Closes the receiving end immediately, terminating active readers and discarding remaining buffered data (used for fail-fast error aborts or task timeouts).
+  * `close`: Closes the transmission end upon successful upstream completion. Buffered messages remain readable until the buffer is exhausted, after which readers receive `nil` (EOF).
+  * `close_reader`: Closes the receiving end immediately, terminating active readers and discarding remaining buffered data (used for fail-fast error aborts or task timeouts). Readers unblocked by cancellation do not receive `nil` as a successful EOF.
 * **Error Classes**:
   * `Rettle::Network::ClosedChannelError`: Raised when attempting to write to a channel whose writer or reader is closed.
   * `Rettle::Network::ProtocolError`: Raised when receiving malformed, incomplete, or corrupted frames over stream transports (`:pipe`). Reading is aborted and the reader descriptor is closed immediately.
@@ -230,10 +233,10 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
 
 ### 5.3 Concurrency & Thread-Safety
 * **Multiplexing Integrity**: Multiple concurrent threads writing to a shared inbound queue or reading from a shared consumer queue must not suffer race conditions or corrupted message boundaries.
-* **Deterministic EOF Synchronization**: Atomic reference counting must ensure downstream channels never close prematurely during fan-in or multi-worker execution.
+* **Deterministic EOF Synchronization**: Atomic reference counting must ensure downstream channels never close prematurely during fan-in or multi-worker execution, and withhold EOF upon failure.
 
 ### 5.4 Fault Tolerance & Cleanup
-* **Fail-Fast Teardown**: Upon an unhandled task exception, the supervisor invokes `close_reader` across all active task channels, unblocking waiting workers and releasing file descriptors immediately without hanging processes or leaving orphaned threads.
+* **Fail-Fast Teardown**: Upon an unhandled task exception, the supervisor invokes `close_reader` across all active task channels, withholding normal EOF, unblocking waiting workers with an abort signal, and releasing file descriptors immediately without hanging processes, leaving orphaned threads, or permitting downstream post-processing on partial data.
 
 ---
 
