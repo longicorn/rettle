@@ -4,18 +4,11 @@ require 'test_helper'
 require 'tmpdir'
 require 'stringio'
 
-begin
-  require 'active_record'
-  require 'sqlite3'
-  RETTLE_ACTIVE_RECORD_AVAILABLE = true
-rescue LoadError
-  RETTLE_ACTIVE_RECORD_AVAILABLE = false
-end
+require 'active_record'
+require 'sqlite3'
 
 class ActiveRecordIntegrationTest < Minitest::Test
   def test_async_reporter_persists_real_sqlite_records
-    skip 'ActiveRecord and sqlite3 are optional dependencies' unless RETTLE_ACTIVE_RECORD_AVAILABLE
-
     Dir.mktmpdir do |dir|
       ActiveRecord::Base.establish_connection(adapter: 'sqlite3', database: File.join(dir, 'reports.sqlite3'), pool: 5)
       ActiveRecord::Base.connection.create_table(:rettle_integration_events) do |table|
@@ -37,7 +30,7 @@ class ActiveRecordIntegrationTest < Minitest::Test
         @sink = e.task(:load, :sink, workers: 2) { |task| task.each_recv { |message| task.emit(message.raw) } }
       end
       pipeline.run(reporter: reporter, logger: Logger.new(StringIO.new))
-      assert_equal [1, 2], @sink.valuess.sort
+      assert_equal [1, 2], @sink.values.sort
       assert_equal 1, model.where(event: 'pipeline_finish', status: 'success').count
       metrics = model.find_by!(event: 'task_finish', task_name: 'sink').metrics
       assert_equal 2, metrics.fetch('transit').fetch('count')

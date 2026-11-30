@@ -24,7 +24,7 @@ class NetworkTest < Minitest::Test
     channel.write(1)
     channel.write(2)
     channel.close_reader
-    assert_nil channel.read
+    assert_raises(Rettle::Network::CancelledError) { channel.read }
     assert_raises(Rettle::Network::ClosedChannelError) { channel.write(3) }
   end
 
@@ -32,10 +32,10 @@ class NetworkTest < Minitest::Test
     [:queue, :pipe].each do |type|
       channel = Rettle::Network.new(type: type)
       started = Queue.new
-      reader = Thread.new { started << true; channel.read }
+      reader = Thread.new { started << true; channel.read rescue Rettle::Network::CancelledError }
       started.pop
       channel.close_reader
-      assert_nil Timeout.timeout(2) { reader.value }
+      assert_equal Rettle::Network::CancelledError, Timeout.timeout(2) { reader.value }
       channel.close
     ensure
       reader&.kill

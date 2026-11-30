@@ -104,6 +104,22 @@ class TestDSL < Minitest::Test
     end
   end
 
+  def test_upstream_failure_does_not_run_post_stream_cleanup
+    %i[queue pipe].each do |network|
+      received = Queue.new
+      cleanup = Queue.new
+      pipeline = build_pipeline do |e|
+        e.task(:extract, :source) { |t| t.send(1); received.pop; raise 'upstream failed' }
+        e.task(:load, :sink) { |t| t.each_recv { received << true }; cleanup << true }
+      end
+      error = assert_raises(RuntimeError) do
+        Timeout.timeout(5) { pipeline.run(network: network, reporter: Rettle::Reporter::Base.new) }
+      end
+      assert_equal 'upstream failed', error.message
+      assert cleanup.empty?, "post-stream cleanup ran for #{network}"
+    end
+  end
+
   def test_simultaneous_failures_do_not_deadlock
     20.times do
       pipeline = build_pipeline do |e|
