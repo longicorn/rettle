@@ -160,9 +160,11 @@ class Rettle
                   notify.call(:error, detail.dup) if pool[:error]
                   notify.call(:finish, detail)
                 end
-                definition.targets.uniq.each do |target|
-                  incoming[target] -= 1
-                  channels[target].close if incoming[target].zero?
+                if status == :success
+                  definition.targets.uniq.each do |target|
+                    incoming[target] -= 1
+                    channels[target].close if incoming[target].zero?
+                  end
                 end
               end
             end
@@ -184,6 +186,7 @@ class Rettle
           unless first_error
             first_error = value
             log.call(:warn) { "[Rettle] Stopping remaining workers after failure: #{value.class}: #{value.message}" }
+            channels.each_value(&:close_reader)
             threads.each { |thread| thread.kill if thread.alive? }
           end
           break
