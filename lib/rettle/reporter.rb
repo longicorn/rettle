@@ -27,6 +27,11 @@ class Rettle
       def flush(timeout: 5)
         true
       end
+
+      def close(timeout: 5)
+        @lock.synchronize { @queue.close }
+        !!@thread.join(timeout)
+      end
     end
 
     class EventReporter < Base
@@ -77,6 +82,7 @@ class Rettle
         @thread = Thread.new do
           loop do
             item = @queue.pop
+            break if item.nil?
             begin
               write.call(item)
             rescue StandardError => e
@@ -96,9 +102,9 @@ class Rettle
           @pending += 1
           begin
             @queue.push(item, true)
-          rescue ThreadError
+          rescue ThreadError, ClosedQueueError
             @pending -= 1
-            @logger.warn { "[Rettle][Report] Queue full; event: #{item.inspect}" }
+            @logger.warn { "[Rettle][Report] Queue unavailable; event: #{item.inspect}" }
           end
         end
       end
@@ -113,6 +119,11 @@ class Rettle
           end
         end
         true
+      end
+
+      def close(timeout: 5)
+        @lock.synchronize { @queue.close }
+        !!@thread.join(timeout)
       end
     end
 
@@ -130,6 +141,10 @@ class Rettle
         result = @writer ? @writer.flush(timeout: timeout) : true
         @logger.warn { '[Rettle][Report] Flush timed out' } unless result
         result
+      end
+
+      def close(timeout: 5)
+        @writer ? @writer.close(timeout: timeout) : true
       end
 
       private

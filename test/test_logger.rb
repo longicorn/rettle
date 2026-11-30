@@ -8,27 +8,40 @@ class LoggerTest < Minitest::Test
     local_io = StringIO.new
     Rettle.logger = Logger.new(global_io)
     local = Logger.new(local_io, level: Logger::INFO)
-    pipeline = Rettle.new(logger: local)
-    pipeline.define_task(:extract, 'source') do |task|
-      task.logger.debug { task.emit('debug evaluated'); 'hidden' }
+    pipeline = build_pipeline do |etl|
+      etl.task(:extract, 'source') do |task|
+      task.logger.debug { raise 'debug evaluated' }
       task.logger('hello')
       task.logger.warn('warning')
+      end
     end
-    pipeline.run
-    assert_empty pipeline.results
-    assert_includes local_io.string, '[Rettle][extract:source] hello'
-    assert_includes local_io.string, '[Rettle][extract:source] warning'
+    pipeline.run(logger: local)
+    assert_includes local_io.string, '[Rettle][extract:source#0] hello'
+    assert_includes local_io.string, '[Rettle][extract:source#0] warning'
     assert_empty global_io.string
   ensure
     Rettle.logger = nil
   end
 
+  def test_declarative_runtime_logs_lifecycle_and_worker_wiring
+    output = StringIO.new
+    logger = Logger.new(output, level: Logger::DEBUG)
+    pipeline = build_pipeline do |e|
+      e.task(:extract, :source) { |task| task.send(1) }
+      e.task(:load, :sink) { |task| task.each_recv {} }
+    end
+    pipeline.run(logger: logger, reporter: Rettle::Reporter::Base.new)
+    assert_includes output.string, '[Rettle] Pipeline started'
+    assert_includes output.string, '[Rettle] Wiring source to sink using queue'
+    assert_includes output.string, '[Rettle] Starting worker #0 for extract:source'
+    assert_includes output.string, '[Rettle] Pipeline completed'
+  end
+
   def test_task_failure_is_logged_and_propagated
     output = StringIO.new
-    pipeline = Rettle.new(logger: Logger.new(output))
-    pipeline.define_task(:extract, 'broken') { raise 'oops' }
-    assert_raises(RuntimeError) { pipeline.run }
-    assert_includes output.string, '[Rettle][extract:broken] Task failed: RuntimeError: oops'
+    pipeline = build_pipeline { |etl| etl.task(:extract, 'broken') { raise 'oops' } }
+    assert_raises(RuntimeError) { pipeline.run(logger: Logger.new(output)) }
+    assert_includes output.string, '[Rettle][extract:broken#0] Task failed: RuntimeError: oops'
     assert_includes output.string, __FILE__
   end
 end

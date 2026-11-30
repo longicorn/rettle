@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative 'test_helper'
+require 'timeout'
 
 class NetworkTest < Minitest::Test
   def test_transports_drain_and_reject_nil
@@ -16,6 +17,39 @@ class NetworkTest < Minitest::Test
       assert_nil channel.read
       assert channel.instance_variable_get(:@channel)[0].closed? if type == :pipe
     end
+  end
+
+  def test_queue_reader_cancellation_discards_buffer_and_rejects_writes
+    channel = Rettle::Network.new(type: :queue, queue_size: 2)
+    channel.write(1)
+    channel.write(2)
+    channel.close_reader
+    assert_nil channel.read
+    assert_raises(Rettle::Network::ClosedChannelError) { channel.write(3) }
+  end
+
+  def test_reader_cancellation_unblocks_waiting_readers
+    [:queue, :pipe].each do |type|
+      channel = Rettle::Network.new(type: type)
+      started = Queue.new
+      reader = Thread.new { started << true; channel.read }
+      started.pop
+      channel.close_reader
+      assert_nil Timeout.timeout(2) { reader.value }
+      channel.close
+    ensure
+      reader&.kill
+      reader&.join
+      channel&.close
+      channel&.close_reader
+    end
+  end
+
+  def test_network_errors_share_rettle_error_hierarchy
+    assert_operator Rettle::Network::ProtocolError, :<, Rettle::Error
+    assert_operator Rettle::Network::ClosedChannelError, :<, Rettle::Error
+    assert_operator Rettle::UndefinedError, :<, Rettle::Error
+    assert_same Rettle::UndefinedError, Rettle::TaskExtract::UndefinedError
   end
 
   def test_invalid_transport

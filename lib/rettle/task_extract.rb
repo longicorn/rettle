@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative "errors"
 require 'pathname'
 require 'fileutils'
 require 'net/http'
@@ -11,8 +12,8 @@ require 'rubygems/package'
 
 class Rettle
   module TaskExtract
-    class UndefinedError < StandardError; end
-    class TransientHTTPError < StandardError; end
+    UndefinedError = Rettle::UndefinedError
+    class TransientHTTPError < Rettle::Error; end
 
     attr_reader :download_metadata
 

@@ -4,41 +4,57 @@
 
 ## 1. Subsystem Overview & Vision
 
-### 1.1. Overview
-The Network subsystem (`Rettle::Network`) provides a unified, transport-agnostic communication layer for the Rettle ETL framework. It abstracts data exchange between pipeline stages (`extract`, `transform`, `load`), enabling tasks to stream data seamlessly whether running in separate threads, separate processes, or across network boundaries.
+### 1.1 Overview
+The Network subsystem (`Rettle::Network`) provides a unified, transport-agnostic communication and routing layer for the Rettle ETL framework. It abstracts data exchange between pipeline stages (`extract`, `transform`, `load`), enabling isolated tasks to stream data seamlessly across thread boundaries, process boundaries, or future network boundaries.
 
-### 1.2. Architectural Vision
-While Rettle's immediate implementation targets lightweight in-memory and local inter-process concurrency, `Rettle::Network` is deliberately architected not to be restricted to the local environment.
+Under Rettle's declarative DSL architecture, the network subsystem decouples pipeline topology wiring (ahead-of-time DAG resolution, fan-in multiplexing, fan-out routing) and execution mechanics (task worker pools, competing consumers) from task-internal processing logic.
 
-By decoupling the pipeline execution DSL from the underlying data transport mechanism:
-- **Local Concurrency (Current)**: Pipeline stages communicate with minimal latency and automatic backpressure using bounded memory queues or Unix pipes.
-- **Distributed Pipelines (Future Vision)**: Without altering pipeline task definitions or user data-handling code, transport drivers (such as TCP sockets or Unix domain sockets) can be introduced to offload resource-intensive transformation or extraction stages to remote servers, worker nodes, or separate container instances.
+### 1.2 Architectural Vision
+While Rettle's current baseline uses thread workers and supports in-memory queue and pipe channels, `Rettle::Network` is deliberately architected not to be restricted to local environments:
+* **Decoupled Execution & Transport**: Tasks interact strictly through abstract communication endpoints (`send` and `each_recv`). Whether data travels through an in-memory queue, an IPC pipe, or a remote socket is fully transparent to user ETL code.
+* **Declarative Topology Wiring**: Channels are instantiated and interconnected ahead of time during pipeline resolution, eliminating runtime wiring logic or mutable closure captures.
+* **Transparent Message Wrapping**: Items traversing the network layer are automatically wrapped into `Rettle::Message` envelopes, preserving direct payload access while surfacing provenance metadata (e.g., `.from`, `.raw`).
+* **Distributed Extensibility**: Future transport drivers (TCP sockets, Unix domain sockets) can be introduced to offload resource-intensive transformation or extraction stages across container or cluster nodes without altering task contracts.
 
 ---
 
 ## 2. Target Users & Scope
 
-### 2.1. Target Users
-* **Ruby & Rails Developers**: Building ETL workflows where pipeline steps need to scale independently across concurrency models (threads vs. processes) without changing task contracts.
-* **Systems Architects**: Designing data ingestion pipelines with a path toward remote execution and distributed node processing as workload volume grows.
+### 2.1 Target Users
+* **Ruby & Rails Developers**: Implementing high-throughput ETL pipelines where tasks scale horizontally (`workers: N`) and communicate across thread/process boundaries without altering task definitions.
+* **Systems Architects**: Designing streaming data ingestion workflows that require built-in backpressure, safe resource cleanup, and a path toward distributed remote node execution.
 
-### 2.2. In Scope
-* **Unified Transport Interface**: Standardized API (`read`, `write`, `close`) powering `Task#send` and `Task#each_recv`.
-* **Thread-based Transport (`:queue`)**:
-  * In-memory inter-thread communication backed by `Thread::SizedQueue`.
-  * Built-in backpressure to prevent downstream pipeline stages from exhausting system memory.
-* **Process-based Transport (`:pipe`)**:
-  * Inter-Process Communication (IPC) via `IO.pipe`.
-  * Object serialization and deserialization via Ruby `Marshal` with hex encoding.
-  * Message framing protocol with explicit byte-length headers for robust stream parsing.
-* **Pipeline Lifecycle Integration**:
-  * Automatic EOF/termination propagation when upstream stages complete (`Rettle#connect` block exit).
-  * Graceful channel teardown.
+### 2.2 In Scope
+* **Unified Transport Interface**: Standardized channel API (`read`, `write`, `close`, `close_reader`) backing `Task#send` and `Task#each_recv`.
+* **Supported Transports**:
+  * **Thread Transport (`:queue`)**: In-memory streaming backed by `Thread::SizedQueue` with bounded buffer capacity (default: 256) ; direct channel operations pass references, while declarative task sends snapshot messages.
+  * **Pipe Transport (`:pipe`)**: `IO.pipe` with length-prefixed, hex-encoded `Marshal` framing. Current workers remain threads; process workers are not implemented.
+* **Ahead-of-Time Channel Wiring & Multi-Target Topology**:
+  * **Fan-In (Multiplexing)**: Multiple upstream tasks or worker threads write into a shared inbound downstream channel.
+  * **Fan-Out (Targeted Routing & Broadcasting)**: Tasks connected to multiple downstream targets route messages conditionally via `task.send(data, to: 'target')` or broadcast to all downstream targets via `task.send(data)`.
+  * **Sequential Auto-Connect**: Automatic channel wiring in definition order when explicit `to:` targets are omitted.
+* **Transparent Message Wrapping (`Rettle::Message`)**:
+  * Transparent delegation to application payloads via `SimpleDelegator` (e.g., `data[:field]`, `data.id`).
+  * Explicit provenance and metadata exposure (`data.from` identifying the sending task name, `data.raw` providing the underlying payload).
+* **Worker Pools & Competing Consumers**:
+  * Channel sharing across multiple worker threads belonging to the same task definition (`workers: N`).
+  * Workers pull concurrently from the task's shared inbound channel (work-stealing) with automatic load balancing.
+* **Coordinated EOF & Lifecycle Management**:
+  * Reference-counted upstream producer tracking for fan-in and worker pools.
+  * Stream EOF (`nil`) is delivered to downstream consumers only when *all* upstream producers connected to that channel have completed.
+  * Clean wake-up and teardown for all competing consumer threads upon channel closure.
+* **Backpressure & Resource Safety**:
+  * Strict channel bounds preventing unbounded buffer growth.
+  * Deterministic descriptor and queue closure preventing deadlocks and memory leaks.
+* **Channel Contract & Error Handling**:
+  * Rejection of `nil` writes (reserved for EOF).
+  * Separation of writer closure (`close`) and reader cancellation (`close_reader`).
+  * Explicit error classes: `Rettle::Network::ClosedChannelError` and `Rettle::Network::ProtocolError`.
 
-### 2.3. Out of Scope (Current Implementation)
-* External message broker infrastructure (e.g., Apache Kafka, RabbitMQ).
-* Complex distributed cluster coordination (e.g., Raft consensus, leader election).
-* Automatic remote service discovery and network mesh routing.
+### 2.3 Out of Scope (Current Baseline)
+* External message brokers (e.g., Apache Kafka, RabbitMQ).
+* Distributed consensus protocols (e.g., Raft, Paxos).
+* Dynamic service discovery and mesh networking.
 
 ---
 
@@ -46,103 +62,188 @@ By decoupling the pipeline execution DSL from the underlying data transport mech
 
 | Capability | Solution Feature | Target Environment | Priority |
 | :--- | :--- | :--- | :--- |
-| **In-Memory Thread Streaming** | `SizedQueue` channel with bounded capacity (256) | Multi-threaded local tasks | High (Implemented) |
-| **IPC Process Streaming** | `IO.pipe` channel with length-prefixed Marshal payload | Multi-process local tasks | High (Implemented) |
-| **Transport Transparency** | Unified `read`/`write`/`close` interface delegated to `Task` | All environments | High (Implemented) |
-| **Backpressure Control** | Bounded channel buffers blocking upstream writes when downstream is saturated | High-volume streaming | High (Implemented) |
-| **Remote Node Streaming** | TCP/TLS socket transport for distributed task execution | Multi-node / Hybrid cloud | Medium (Roadmap) |
-| **Binary Serialization** | Raw binary framing without hex conversion overhead | Performance optimization | Medium (Roadmap) |
+| **In-Memory Streaming** | `SizedQueue` channel with bounded capacity (256) | Multi-threaded local tasks | High (Baseline) |
+| **Pipe Streaming** | `IO.pipe` channel with length-prefixed hex Marshal payload | Thread workers | High (Baseline) |
+| **Ahead-of-Time Wiring** | Graph-level channel instantiation based on `to:` declarations | All environments | High (Baseline) |
+| **Fan-In Multiplexing** | Shared inbound channel receiving from multiple upstream producers | Multi-producer topologies | High (Baseline) |
+| **Fan-Out Routing** | Conditional routing (`to:`) and full downstream broadcasting | Multi-consumer topologies | High (Baseline) |
+| **Message Encapsulation** | `Rettle::Message` transparent wrapper with `.from` and `.raw` | All channel transmissions | High (Baseline) |
+| **Worker Pool Balancing** | Shared inbound channel with competing consumer work-stealing | High-throughput tasks (`workers: N`) | High (Baseline) |
+| **Coordinated EOF** | Producer reference counting ensuring EOF only after all writers finish | Multiplexed / Pooled channels | High (Baseline) |
+| **Backpressure Control** | Bounded channel buffers suspending upstream writes when full | High-volume streaming | High (Baseline) |
+| **Channel Contracts & Errors** | `ClosedChannelError`, `ProtocolError`, reader cancellation | Robust stream supervision | High (Baseline) |
+| **Remote Socket Transport** | TCP/TLS socket transport for distributed task execution | Multi-node / Cloud instances | Medium (Roadmap) |
+| **Direct Binary Framing** | Big-endian binary length prefixing eliminating hex conversion | High-throughput optimization | Medium (Roadmap) |
 
 ---
 
 ## 4. Architecture & Technical Design
 
-### 4.1. Channel Abstraction Model
-Tasks in Rettle interact solely with `Rettle::Task#send` and `Rettle::Task#each_recv`. The task delegates low-level I/O operations to an encapsulated `Rettle::Network` instance.
+### 4.1 Channel Abstraction & Topology Model
+
+Tasks in Rettle never communicate directly; all data exchange is mediated by `Rettle::Network` channel instances configured ahead of time by the DAG compiler:
 
 ```mermaid
-flowchart LR
-    subgraph Upstream ["Upstream Task (Extract/Transform)"]
-        T1["Task#send(data)"]
+flowchart TD
+    subgraph Upstream ["Upstream Tasks"]
+        U1["Extract Task 1<br/>task.send(data)"]
+        U2["Extract Task 2<br/>task.send(data, to: 'transform')"]
     end
 
-    subgraph NetworkLayer ["Rettle::Network Abstraction"]
+    subgraph NetworkLayer ["Rettle::Network Channel & Routing Layer"]
         direction TB
-        Switch{"Transport Type"}
-        Q["QueueChannel (SizedQueue)"]
-        P["PipeChannel (IO.pipe + Framing)"]
-        TCP["Future: SocketChannel (TCP/TLS)"]
-        Switch -->|:queue| Q
-        Switch -->|:pipe| P
-        Switch -->|:tcp| TCP
+        Router["Ahead-of-Time Channel Router<br/>(Fan-In Multiplexer / Fan-Out Dispatcher)"]
+        MsgWrap["Message Envelope<br/>Rettle::Message.new(data, from: task_name)"]
+
+        subgraph ChannelInstance ["Task Inbound Channel (:queue or :pipe)"]
+            Buf["Bounded Buffer / Pipe (Capacity: 256)"]
+            Coord["Producer Ref-Counter / EOF Coordinator"]
+        end
+
+        Router --> MsgWrap
+        MsgWrap --> Buf
+        Coord -.->|Closes upon all producers finished| Buf
     end
 
-    subgraph Downstream ["Downstream Task (Transform/Load)"]
-        T2["Task#each_recv"]
+    subgraph Downstream ["Downstream Task Worker Pool ('transform', workers: 3)"]
+        direction TB
+        W1["Worker 1 (each_recv)"]
+        W2["Worker 2 (each_recv)"]
+        W3["Worker 3 (each_recv)"]
     end
 
-    T1 --> Switch
-    Q --> T2
-    P --> T2
-    TCP --> T2
+    U1 --> Router
+    U2 --> Router
+    Buf -->|Competing Consumers / Work-Stealing| W1
+    Buf -->|Competing Consumers / Work-Stealing| W2
+    Buf -->|Competing Consumers / Work-Stealing| W3
 ```
 
-### 4.2. Supported Transports
+### 4.2 Supported Transports
 
 #### 1. Queue Transport (`type: :queue`)
 * **Underlying Primitive**: `Thread::SizedQueue.new(256)`.
 * **Behavior**:
-  * `write(data)`: Pushes directly into the queue. Suspends the calling thread if 256 items are queued until downstream consumes.
-  * `read`: Pops from the queue. Suspends calling thread until an item arrives or queue is closed.
-  * `close`: Calls `SizedQueue#close`. Downstream `read` returns `nil` when the queue is empty, signaling termination.
+  * `write(data)`: Pushes directly into the queue. Suspends calling thread if buffer capacity (256 items) is reached until downstream consumers pop items.
+  * `read`: Pops from the queue. Suspends calling thread until an item arrives or the queue is closed.
+  * `close`: Calls `SizedQueue#close`. Drains remaining queued items; subsequent reads return `nil`, signaling EOF to consumers.
+  * `close_reader`: Unblocks pending readers and drains queue resources upon early task termination.
 
 #### 2. Pipe Transport (`type: :pipe`)
-* **Underlying Primitive**: `IO.pipe` (unidirectional anonymous pipe).
+* **Underlying Primitive**: `IO.pipe` (unidirectional anonymous Unix pipe).
 * **Wire Protocol & Framing**:
-  * **Serialization**: `Marshal.dump(data).unpack("h*")[0]` converts arbitrary Ruby objects into a hexadecimal string.
-  * **Framing Header**: Payload size in bytes followed by newline delimiter (`\n`).
+  * **Serialization**: `Marshal.dump(data).unpack("h*")[0]` converts arbitrary Ruby objects into hexadecimal strings.
+  * **Framing Header**: Payload byte length as an ASCII integer followed by a newline delimiter (`\n`).
   * **Frame Structure**:
     ```
     <payload_length_in_bytes>\n<hex_encoded_serialized_payload>
     ```
   * **Reading**:
-    1. Read length line via `IO#readline` and parse integer size.
+    1. Read length header via `IO#readline` and parse integer size.
     2. Read exact payload bytes via `IO#read(size)`.
     3. Reconstruct object via `[payload].pack("h*")` and `Marshal.load`.
-  * **EOF Handling**: Returns `nil` upon `EOFError` when the write end of the pipe is closed.
+  * **EOF Handling**: Returns `nil` when `IO#readline` encounters `EOFError` after writer file descriptor closure.
+  * **Reader Cancellation**: `close_reader` closes the read descriptor `@fds[0]` immediately.
 
-### 4.3. Lifecycle and Teardown
-1. **Instantiation**: Receiver tasks (`:transform`, `:load`) instantiate their own network channel upon initialization (`type != :extract`).
-2. **Channel Interconnection**: `Rettle#connect` passes receiver task references to upstream tasks.
-3. **Graceful Completion**: Upon completion of the upstream processing block, `Rettle#connect` invokes `close` on all connected downstream task networks.
-4. **Termination Signal**: Downstream `each_recv` loop terminates when `read` evaluates to `nil`.
+### 4.3 Multi-Target Routing & Multiplexing Mechanics
+
+1. **Ahead-of-Time Channel Wiring**:
+   * During pipeline execution preparation (`run`), each task definition's inbound channel is instantiated.
+   * Outbound routing tables are built from `to:` declarations:
+     * **Sequential Connection**: If `to:` is omitted, the task's outbound target is set to the subsequent task in definition order.
+     * **Explicit Target**: `to: 'task_name'` binds the outbound target to the specified task's inbound channel.
+     * **Fan-Out**: `to: ['target_a', 'target_b']` registers multiple outbound channels.
+2. **Fan-In (Multiplexing)**:
+   * When multiple upstream tasks (or multiple upstream worker threads) target the same downstream task, all writers hold references to the target task's inbound channel.
+   * The network channel coordinates thread-safe concurrent writes.
+3. **Fan-Out (Targeted Routing & Broadcasting)**:
+   * When a task calls `task.send(data, to: 'target_a')`, the network layer looks up `'target_a'` in the task's outbound channel map and writes only to that channel.
+   * When a task calls `task.send(data)` without a target, the network layer broadcasts the message to *all* registered downstream channels.
+
+### 4.4 Transparent Message Encapsulation (`Rettle::Message`)
+
+> [!NOTE]
+> Detailed requirements, multi-hop lifecycle rules, and architectural decisions are consolidated in [Message Subsystem PRD (`docs/message/prd.md`)](../message/prd.md) and [Message Subsystem ADR (`docs/message/adr.md`)](../message/adr.md).
+
+To provide provenance and routing metadata without forcing task logic to manually unwrap payloads:
+* **Automatic Wrapping**: During transmission (`Task#send`), the network layer encapsulates the raw payload into a `Rettle::Message` object before pushing into the channel:
+  ```ruby
+  message = Rettle::Message.new(payload, from: task.name)
+  ```
+* **Transparent Delegation**: `Rettle::Message` inherits from `SimpleDelegator` (or delegates method calls directly to `payload`), allowing downstream receivers to interact with the message as if it were the raw object:
+  ```ruby
+  task.each_recv do |data|
+    # Transparent access to payload methods
+    record_id = data[:id]
+
+    # Metadata inspection
+    source_task = data.from
+    raw_payload = data.raw
+  end
+  ```
+* **Integrity Across Serialization**: For `:pipe` transports, `Rettle::Message` objects are fully serialized and reconstituted with `.from` and metadata intact across process boundaries.
+
+### 4.5 Task Worker Pools & Competing Consumers
+
+1. **Shared Inbound Channel**:
+   * For tasks configured with `workers: N` (or `workers: :cpu`), all $N$ worker threads share the single inbound `Rettle::Network` channel assigned to that task.
+2. **Competing Consumers (Work-Stealing)**:
+   * Workers execute identical task execution blocks and concurrently invoke `read` on the shared channel via `task.each_recv`.
+   * The underlying transport (`Thread::SizedQueue` or synchronized pipe reader) guarantees that each message is consumed by exactly one available worker, naturally balancing workload without centralized dispatching.
+3. **Multi-Worker Topologies**:
+   * Seamlessly supports `1:N` distribution (single extractor feeding a pool of transformers), `N:M` processing (parallel transformers feeding parallel aggregators), and `N:1` collection (parallel transformers feeding a single database loader).
+
+### 4.6 Lifecycle Management & Coordinated EOF Termination
+
+In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurely when one producer finishes would starve remaining producers and crash downstream workers:
+1. **Producer Reference Counting**:
+   * Each inbound channel maintains an active producer reference count initialized to the number of upstream writer tasks/workers connected to it.
+2. **Coordinated Channel Closure**:
+   * As each upstream task/worker completes its execution block, it notifies the downstream channel of writer completion.
+   * The downstream channel decrements its active producer counter.
+   * Only when the producer counter reaches zero does the channel execute its actual writer `close`.
+3. **Competing Consumer Termination**:
+   * For `:queue` transports, `SizedQueue#close` causes all waiting worker threads in the pool to receive `nil` once queued items are drained, allowing all $N$ worker threads to exit cleanly.
+   * For `:pipe` transports, closing the write file descriptor delivers `EOFError` to readers once buffered bytes are consumed, signaling `nil` to consumers.
+
+### 4.7 Channel Contract, Validation & Error Handling
+
+* **Nil Rejection**: Passing `nil` to `write` raises `ArgumentError`. `nil` is strictly reserved as the internal stream termination (EOF) sentinel.
+* **Writer Closure vs. Reader Cancellation**:
+  * `close`: Closes the transmission end. Buffered messages remain readable until the buffer is exhausted.
+  * `close_reader`: Closes the receiving end immediately, terminating active readers and discarding remaining buffered data (used for fail-fast error aborts or task timeouts).
+* **Error Classes**:
+  * `Rettle::Network::ClosedChannelError`: Raised when attempting to write to a channel whose writer or reader is closed.
+  * `Rettle::Network::ProtocolError`: Raised when receiving malformed, incomplete, or corrupted frames over stream transports (`:pipe`). Reading is aborted and the reader descriptor is closed immediately.
 
 ---
 
 ## 5. Non-Functional Requirements
 
-* **Performance & Latency**:
-  * In-memory queue transport must incur negligible overhead over raw thread synchronization.
-  * Pipe/stream transport must flush buffer headers reliably without deadlocking downstream readers.
-* **Memory Safety & Backpressure**:
-  * Channel buffers must remain bounded (`QUEUE_SIZE = 256`) to prevent unbound memory growth during large batch transformations.
-* **Fault Tolerance & Cleanup**:
-  * Channels must reliably close file descriptors and unblock awaiting threads when upstream tasks encounter fatal exceptions or shutdowns.
+### 5.1 Performance & Latency
+* **In-Memory Channel**: Direct `Network` queue operations pass object references. Declarative `task.send` snapshots messages with `Marshal` before queue delivery, so pipeline messages require Marshal-compatible payloads and incur copying overhead.
+* **Efficient Stream I/O**: The `:pipe` transport must flush headers promptly to prevent reader latency without introducing excessive small-packet fragmentation.
+
+### 5.2 Memory Safety & Backpressure
+* **Bounded Buffer Limits**: Channels must enforce strict capacity limits (default `QUEUE_SIZE = 256`), preventing upstream producers from saturating process memory when downstream consumers are slow.
+* **Kernel Pipe Backpressure**: For `:pipe`, operating system pipe buffer limits naturally suspend upstream write calls until the downstream OS process consumes data.
+
+### 5.3 Concurrency & Thread-Safety
+* **Multiplexing Integrity**: Multiple concurrent threads writing to a shared inbound queue or reading from a shared consumer queue must not suffer race conditions or corrupted message boundaries.
+* **Deterministic EOF Synchronization**: Atomic reference counting must ensure downstream channels never close prematurely during fan-in or multi-worker execution.
+
+### 5.4 Fault Tolerance & Cleanup
+* **Fail-Fast Teardown**: Upon an unhandled task exception, the supervisor invokes `close_reader` across all active task channels, unblocking waiting workers and releasing file descriptors immediately without hanging processes or leaving orphaned threads.
 
 ---
 
 ## 6. Future Extensibility & Distributed Roadmap
 
-1. **TCP / Remote Socket Transport (`:tcp`)**:
-   * Allow worker processes on remote hosts or separate containers to register as downstream tasks.
-   * Enables heterogeneous workloads (e.g., lightweight extraction on edge, GPU/heavy transformation on dedicated cluster node).
-2. **Unix Domain Sockets (`:unix`)**:
-   * Faster IPC alternative to anonymous pipes for independent OS processes without parent-child inheritance constraints.
-3. **Direct Binary Framing**:
-   * Replace hex encoding (`pack("h*")` / `unpack("h*")`) in pipe/socket transports with direct binary 4-byte/8-byte big-endian length prefixing to halve I/O payload size and reduce CPU serialization overhead.
-
-### Current channel contract
-
-Only `:queue` and `:pipe` are supported; other types raise `ArgumentError`. `nil` is reserved for EOF and cannot be written. Pipe readers close their descriptor at EOF after buffered frames are consumed. Invalid or truncated frames raise `Rettle::Network::ProtocolError`; writes to a closed pipe reader raise `Rettle::Network::ClosedChannelError`.
-
-On invalid pipe frames, the reader is closed and `ProtocolError` is raised. A receiving task closes its pipe reader when it terminates early; callers managing a channel directly can use `close_reader` to cancel reading. Writing to a closed channel raises `ClosedChannelError` for either transport.
+1. **TCP / TLS Socket Transport (`:tcp`)**:
+   * Enables downstream tasks to run on separate hosts, worker containers, or edge nodes.
+   * Senders connect via TCP sockets; receiver tasks bind listening servers.
+2. **Unix Domain Socket Transport (`:unix`)**:
+   * Provides high-performance IPC between independent processes on the same host without requiring a shared process parent hierarchy.
+3. **Direct Binary Length-Prefix Framing**:
+   * Replaces hexadecimal conversion (`pack("h*")` / `unpack("h*")`) with direct 4-byte/8-byte big-endian binary length headers.
+   * Halves payload byte volume on the wire and eliminates hex encoding CPU overhead in high-throughput pipelines.
