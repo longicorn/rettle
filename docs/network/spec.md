@@ -123,6 +123,14 @@ Agreed optimization to amortize per-item serialization and channel synchronizati
 
 ---
 
+### 5.1 Whole-batch serialization (opt-in)
+
+`pipeline.run(batch_size: 100, batch_serialization: true, serializer: :marshal)` buffers messages per producer and target, serializes each full batch once, and decodes it once on receipt. `each_recv` still yields individual messages. A partial batch is serialized when its producer completes successfully. The default `batch_serialization: false` keeps send-time snapshots for Marshal and JSON.
+
+With this option, a send buffers references until serialization; it does not snapshot at `send`. The caller must keep the payload and nested metadata unchanged until all relevant target batches have been serialized. There is no public per-batch flush acknowledgement, so keeping them unchanged until the producer finishes is the safe rule. Mutating them concurrently with serialization is unsafe. Marshal can preserve shared references within one batch: sending the same mutable object more than once may make the received items share it. Serialized fan-out batches are decoded independently. With `serializer: :none`, references remain shared after delivery as well; batching does not provide isolation. Pipe and queue support the serializing modes; `:none` remains queue-only.
+
+---
+
 ## 6. Error Taxonomy — Baseline
 
 * `ArgumentError`: Raised when `nil` is passed to `write` (`nil` is reserved for EOF) or an unsupported `type:` is passed to `Network.new`.

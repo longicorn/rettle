@@ -328,7 +328,8 @@ If `:queue` bypassed serialization via shared object references, mutations after
 * **Optimize Throughput**:
   * `serializer: :none` explicitly opts into shared references on thread-based `:queue`; `:pipe` rejects it. Senders and consumers must coordinate mutations, and fan-out consumers share the payload.
   1. **Serializer Selection**: Keep `Marshal` as the default for Ruby type preservation; offer `JSON` explicitly for compatible payloads. `Rettle::TransportCodec` owns selection and message encoding. Document conversion behavior so users can choose; add other serializers when needed. Pipe channel framing currently uses Marshal independently of this selection.
-  2. **Opt-In Batching (`batch_size`)**: Buffer and serialize multiple items per channel operation while keeping the 1-item `Task#send` / `Task#each_recv` API and unbatched default for synchronous/test compatibility.
+  2. **Opt-In Batching (`batch_size`)**: `batch_serialization: true` additionally defers serialization to batch flush; callers must keep buffered data unchanged until serialization completes. The default retains per-send snapshots.
+     **Batching**: Buffer and serialize multiple items per channel operation while keeping the 1-item `Task#send` / `Task#each_recv` API and unbatched default for synchronous/test compatibility.
   3. **Binary Length-Prefixed Framing on `:pipe`**: Eliminate hex encoding in favor of raw binary framing to remove conversion CPU cost and halve wire size.
 * **Separate Rationale from Wire Details**:
   * Concrete wire formats, serializer contracts, and flush rules are maintained in [Technical Spec](spec.md).
