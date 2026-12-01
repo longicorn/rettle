@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "network"
+require_relative "transport_codec"
 require_relative "task_common"
 require_relative "task_extract"
 require_relative "task_transform"
@@ -63,7 +64,7 @@ class Rettle
     def each_recv
       if block_given?
         while true do
-          data = @pipeline_input ? @pipeline_input.pop : read
+          data = @pipeline_input ? pipeline_receive : read
           break if data.nil?
           record_transit(data) if @pipeline_input && data.is_a?(Rettle::Message)
           yield data
@@ -87,10 +88,33 @@ class Rettle
       overall[:max] = [overall[:max], end_to_end].compact.max
     end
 
-    def configure_pipeline(input, outputs, transport:, emit:)
+    def configure_pipeline(input, outputs, transport:, emit:, serializer: :marshal, batch_size: 1)
       @pipeline_input, @pipeline_outputs = input, outputs
       @pipeline_transport = transport
       @pipeline_emit = emit
+      @pipeline_codec = TransportCodec.new(serializer)
+      @legacy_transport = serializer == :marshal && batch_size == 1
+      @batch_size = batch_size
+      @outbound_batches = Hash.new { |hash, key| hash[key] = [] }
+      @inbound_batch = []
+    end
+
+    def pipeline_receive
+      return @pipeline_input.pop if @legacy_transport
+      while @inbound_batch.empty?
+        batch = @pipeline_input.pop
+        return nil if batch.nil?
+        @inbound_batch = batch
+      end
+      @pipeline_codec.load(@inbound_batch.shift).first
+    end
+
+    def flush_pipeline
+      @outbound_batches.each do |target, batch|
+        next if batch.empty?
+        @pipeline_outputs.fetch(target).push(batch.dup)
+        batch.clear
+      end
     end
 
     def send(data, to: nil, origin: nil, metadata: nil)
@@ -104,14 +128,21 @@ class Rettle
         else
           Rettle::Message.new(data, from: @name, origin: origin, metadata: metadata)
         end
-        # Snapshot all branches before publishing any of them so that one
-        # consumer cannot mutate a payload while another is being copied.
-        if @pipeline_transport == :pipe && targets.size == 1
-          # The pipe serializes the message before sending it.
+        if @legacy_transport && @pipeline_transport == :pipe && targets.size == 1
           @pipeline_outputs.fetch(targets.first).push(message)
+        elsif @legacy_transport && !targets.empty?
+          snapshot = Marshal.dump(message)
+          targets.each { |target| @pipeline_outputs.fetch(target).push(Marshal.load(snapshot)) }
         elsif !targets.empty?
-          serialized = Marshal.dump(message)
-          targets.each { |target| @pipeline_outputs.fetch(target).push(Marshal.load(serialized)) }
+          snapshot = @pipeline_codec.dump([message])
+          targets.each do |target|
+            batch = @outbound_batches[target]
+            batch << snapshot
+            if batch.size >= @batch_size
+              @pipeline_outputs.fetch(target).push(batch.dup)
+              batch.clear
+            end
+          end
         end
         return
       end
