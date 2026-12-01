@@ -1,6 +1,6 @@
 # Product Requirements Document (PRD) - Rettle Network Subsystem
 
-[日本語 (Japanese)](prd.ja.md)
+[日本語 (Japanese)](prd.ja.md) | [Technical Spec](spec.md) | [ADR](adr.md)
 
 ## 1. Subsystem Overview & Vision
 
@@ -12,6 +12,7 @@ Under Rettle's declarative DSL architecture, the network subsystem decouples pip
 ### 1.2 Architectural Vision
 While Rettle's current baseline uses thread workers and supports in-memory queue and pipe channels, `Rettle::Network` is deliberately architected not to be restricted to local environments:
 * **Decoupled Execution & Transport**: Tasks interact strictly through abstract communication endpoints (`send` and `each_recv`). Whether data travels through an in-memory queue, an IPC pipe, or a remote socket is fully transparent to user ETL code.
+* **Serialization Boundary & Data Independence**: By default, declarative task sends (`task.send`) isolate payloads by serializing at the task boundary rather than sharing mutable object references. This snapshot semantics prevents post-send sender mutations or concurrent fan-out mutations from corrupting other tasks, and ensures user code behaves identically across `Thread`, `fork` (process), `:queue`, `:pipe`, and future remote-machine boundaries.
 * **Declarative Topology Wiring**: Channels are instantiated and interconnected ahead of time during pipeline resolution, eliminating runtime wiring logic or mutable closure captures.
 * **Transparent Message Wrapping**: Items traversing the network layer are automatically wrapped into `Rettle::Message` envelopes, preserving direct payload access while surfacing provenance metadata (e.g., `.from`, `.raw`).
 * **Distributed Extensibility**: Future transport drivers (TCP sockets, Unix domain sockets) can be introduced to offload resource-intensive transformation or extraction stages across container or cluster nodes without altering task contracts.
@@ -132,19 +133,11 @@ flowchart TD
 
 #### 2. Pipe Transport (`type: :pipe`)
 * **Underlying Primitive**: `IO.pipe` (unidirectional anonymous Unix pipe).
-* **Wire Protocol & Framing**:
-  * **Serialization**: `Marshal.dump(data).unpack("h*")[0]` converts arbitrary Ruby objects into hexadecimal strings.
-  * **Framing Header**: Payload byte length as an ASCII integer followed by a newline delimiter (`\n`).
-  * **Frame Structure**:
-    ```
-    <payload_length_in_bytes>\n<hex_encoded_serialized_payload>
-    ```
-  * **Reading**:
-    1. Read length header via `IO#readline` and parse integer size.
-    2. Read exact payload bytes via `IO#read(size)`.
-    3. Reconstruct object via `[payload].pack("h*")` and `Marshal.load`.
-  * **EOF Handling**: Returns `nil` when `IO#readline` encounters `EOFError` after writer file descriptor closure.
-  * **Reader Cancellation**: `close_reader` closes the read descriptor `@fds[0]` immediately.
+* **Behavior**:
+  * Serializes and frames each message over the byte stream so arbitrary payloads traverse stream boundaries cleanly without delimiter collisions.
+  * **EOF Handling**: Returns `nil` when the reader observes EOF after writer file descriptor closure.
+  * **Reader Cancellation**: `close_reader` closes the read descriptor immediately.
+  * Concrete wire framing and serializer formats are specified in [Technical Spec](spec.md#4-wire-protocol--framing-pipe).
 
 ### 4.3 Multi-Target Routing & Multiplexing Mechanics
 
@@ -224,7 +217,7 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
 ## 5. Non-Functional Requirements
 
 ### 5.1 Performance & Latency
-* **In-Memory Channel**: Direct `Network` queue operations pass object references. Declarative `task.send` snapshots messages with `Marshal` before queue delivery, so pipeline messages require Marshal-compatible payloads and incur copying overhead.
+* **Serialization-Preserving Optimization**: Direct `Network` queue operations pass object references, whereas declarative `task.send` normally enforces serialization at the task boundary to preserve data independence and portability across threads, processes (`fork`), and remote hosts. For workloads that explicitly accept shared mutable data, `serializer: :none` passes references on thread-based queues only; `:pipe` rejects it. Other options include opt-in JSON, batching, and binary stream framing (see [Technical Spec](spec.md)).
 * **Efficient Stream I/O**: The `:pipe` transport must flush headers promptly to prevent reader latency without introducing excessive small-packet fragmentation.
 
 ### 5.2 Memory Safety & Backpressure
@@ -248,5 +241,7 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
 2. **Unix Domain Socket Transport (`:unix`)**:
    * Provides high-performance IPC between independent processes on the same host without requiring a shared process parent hierarchy.
 3. **Direct Binary Length-Prefix Framing**:
-   * Replaces hexadecimal conversion (`pack("h*")` / `unpack("h*")`) with direct 4-byte/8-byte big-endian binary length headers.
+   * Replaces hexadecimal conversion (`pack("h*")` / `unpack("h*")`) with direct fixed-width big-endian binary length headers.
    * Halves payload byte volume on the wire and eliminates hex encoding CPU overhead in high-throughput pipelines.
+4. **Opt-In Fast Serializers & Batching**:
+   * Allows workloads with compatible data types to opt into faster serializers (`JSON`, `MessagePack`) and `batch_size` buffering while keeping `Task#send` / `Task#each_recv` item-level APIs and data-independence guarantees intact (see [Technical Spec](spec.md)).

@@ -1,11 +1,11 @@
 # Architecture Decision Records (ADR) - Rettle Network Subsystem
 
-[日本語 (Japanese)](adr.ja.md)
+[日本語 (Japanese)](adr.ja.md) | [PRD](prd.md) | [Technical Spec](spec.md)
 
 * **Status**: Accepted
-* **Date**: 2026-11-21 (Updated: 2026-11-30)
+* **Date**: 2026-11-21 (Updated: 2026-12-01)
 * **Deciders**: Rettle Core Contributors
-* **Consulted**: `docs/network/prd.md`, `docs/adr.md`, `docs/task/adr.md`, `lib/rettle/network.rb`
+* **Consulted**: `docs/network/prd.md`, `docs/network/spec.md`, `docs/adr.md`, `docs/task/adr.md`, `lib/rettle/network.rb`
 
 This document records the architectural and design decisions established for the `Rettle::Network` communication subsystem within the Rettle ETL framework.
 
@@ -17,13 +17,14 @@ This document records the architectural and design decisions established for the
 | :--- | :--- | :--- |
 | **Channel Abstraction** | Transport-Agnostic Unified Channel (`read`, `write`, `close`, `close_reader`) | Decouples ETL task logic from underlying concurrency primitives (threads, pipes, sockets). |
 | **Transport Strategy** | Dual Transport: Bounded In-Memory Queue (`:queue`) and IPC Pipe (`:pipe`) | Provides an in-memory channel and a framed pipe transport; declarative sends snapshot messages. |
-| **Wire Protocol** | Length-Prefixed Hex-Encoded Marshal Serialization | Delimits stream messages cleanly over byte streams (`IO.pipe`) without framing collisions. |
+| **Wire Protocol** | Binary Length-Prefixed Marshal Serialization | Delimits stream messages cleanly over byte streams (`IO.pipe`) without framing collisions. |
 | **Lifecycle & EOF** | Coordinated EOF via Upstream Producer Reference Counting | Ensures channels remain open during fan-in and multi-worker execution until all writers complete successfully, withholding EOF upon failure. |
 | **Validation & Errors** | Rejection of `nil` Writes, Dedicated `ClosedChannelError` & `ProtocolError` | Preserves `nil` strictly for EOF; isolates broken pipes and malformed framing safely. |
 | **Cancellation** | Explicit Reader Cancellation (`close_reader`) vs. Writer Closure (`close`) | Allows draining buffered items on normal termination while unblocking readers immediately with an abort signal on failure. |
 | **Topology & Wiring** | Ahead-of-Time DAG Channel Wiring, Auto-Connect, and Multi-Target Routing | Resolves topology statically from `to:` declarations; supports fan-in multiplexing and fan-out dispatch. |
 | **Message Encapsulation** | Transparent `Rettle::Message` Envelope via `SimpleDelegator` | Preserves direct payload method access while providing source provenance (`.from`) and metadata (`.raw`). |
 | **Worker Pools** | Shared Inbound Channels with Competing Consumers (Work-Stealing) | Dynamically balances workloads across worker pools (`workers: N`) with coordinated EOF teardown. |
+| **Serialization & Optimization** | Default Serialization + Opt-In Shared References, Fast Serializers, Batching & Binary Framing | Preserves data independence across `Thread`/`fork`/remote boundaries while enabling high-throughput optimization. |
 
 ---
 
@@ -87,6 +88,8 @@ Queue and pipe are transport choices; selecting a pipe does not start a process.
 
 ## ADR-NET-003: Length-Prefixed Hex-Encoded Marshal Wire Protocol
 
+Superseded by binary framing in ADR-NET-010 and the technical specification.
+
 ### Status
 Accepted
 
@@ -111,7 +114,7 @@ When streaming arbitrary Ruby objects over stream-oriented transports (such as `
   * Hex representation simplifies stream inspection and debugging.
 * **Negative**:
   * Hex encoding doubles payload size on the wire and adds conversion CPU cycles.
-  * Architectural roadmap includes transitioning to raw binary 4-byte big-endian length prefixing for performance optimization in high-throughput environments.
+  * Architectural roadmap transitions to raw binary length prefixing and pluggable serializers without changing the channel boundary contract (see `ADR-NET-010` and [Technical Spec](spec.md)).
 
 ---
 
@@ -305,9 +308,45 @@ ETL pipelines frequently encounter performance bottlenecks in CPU-heavy transfor
 
 ---
 
+## ADR-NET-010: Serialization Boundary, Data Independence, and Serialization-Preserving Optimization
+
+### Status
+Accepted
+
+### Context
+High-volume ETL workloads incur measurable CPU and synchronization overhead from per-message `Marshal` snapshots and hex-encoded `:pipe` framing. A common optimization idea is to bypass serialization on in-memory `:queue` channels (`no_marshal` / reference passing). However, Rettle's architecture is designed to scale across multiple execution boundaries:
+1. **Thread workers** (`:queue` and `:pipe` today).
+2. **Process workers (`fork`)** and isolated IPC (`:pipe`, `:unix`).
+3. **Distributed / remote machines** (`:tcp` in the roadmap).
+
+If `:queue` bypassed serialization via shared object references, mutations after `task.send` or concurrent mutations across fan-out consumers would corrupt state, and user tasks would silently break when moving from `Thread` to `fork` or remote machines.
+
+### Decision
+* **Default Serialization Boundary and Explicit Shared References**:
+  * Data independence (snapshot semantics at send time) is the default contract of `Task#send`, regardless of whether the underlying transport is `:queue`, `:pipe`, or a remote socket.
+  * Concrete serializer choices (`Marshal`, `JSON`, `MessagePack`) are implementation details behind this boundary, not the boundary itself.
+* **Optimize Throughput**:
+  * `serializer: :none` explicitly opts into shared references on thread-based `:queue`; `:pipe` rejects it. Senders and consumers must coordinate mutations, and fan-out consumers share the payload.
+  1. **Serializer Selection**: Keep `Marshal` as the default for Ruby type preservation; offer `JSON` explicitly for compatible payloads. `Rettle::TransportCodec` owns selection and message encoding. Document conversion behavior so users can choose; add other serializers when needed. Pipe channel framing currently uses Marshal independently of this selection.
+  2. **Opt-In Batching (`batch_size`)**: Buffer and serialize multiple items per channel operation while keeping the 1-item `Task#send` / `Task#each_recv` API and unbatched default for synchronous/test compatibility.
+  3. **Binary Length-Prefixed Framing on `:pipe`**: Eliminate hex encoding in favor of raw binary framing to remove conversion CPU cost and halve wire size.
+* **Separate Rationale from Wire Details**:
+  * Concrete wire formats, serializer contracts, and flush rules are maintained in [Technical Spec](spec.md).
+
+### Consequences
+* **Positive**:
+  * Preserves data isolation by default; shared-reference mode explicitly gives up isolation and portability.
+  * Enables substantial throughput improvements while keeping `Task#send` / `Task#each_recv` contracts intact.
+* **Negative**:
+  * Opt-in fast serializers narrow supported Ruby types compared to `Marshal`.
+  * Opt-in batching increases buffered memory per channel (`queue_size * batch_size`) and requires deterministic flushing on normal task completion.
+
+---
+
 ## References
 
 * **Subsystem PRD**: [docs/network/prd.md](prd.md)
+* **Subsystem Technical Spec**: [docs/network/spec.md](spec.md)
 * **Task Subsystem ADR**: [docs/task/adr.md](../task/adr.md)
 * **Framework Architecture Decisions**: [docs/adr.md](../adr.md) (ADR-002, ADR-005, ADR-006, ADR-007)
 * **Implementation**:
