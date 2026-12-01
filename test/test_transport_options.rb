@@ -4,6 +4,34 @@ require_relative 'test_helper'
 require 'timeout'
 
 class TransportOptionsTest < Minitest::Test
+  def test_none_whole_batches_deliver_all_items_to_each_target
+    [1, 2, 10].each do |batch_size|
+      gates = { a: Queue.new, b: Queue.new }
+      values = Array.new(5) { |i| { index: i } }
+      received = { a: [], b: [] }
+      pipeline = build_pipeline do |e|
+        e.task(:extract, :source, to: [:a, :b]) do |t|
+          values.each { |value| t.send(value) }
+          gates.each_value { |gate| gate << true }
+        end
+        %i[a b].each do |name|
+          e.task(:load, name, to: []) do |t|
+            gates.fetch(name).pop
+            t.each_recv { |message| received.fetch(name) << message.raw }
+          end
+        end
+      end
+      Timeout.timeout(5) do
+        pipeline.run(serializer: :none, batch_size: batch_size, batch_serialization: true,
+                     reporter: Rettle::Reporter::Base.new)
+      end
+      received.each_value do |items|
+        assert_equal [0, 1, 2, 3, 4], items.map { |item| item[:index] }
+        items.each_with_index { |item, index| assert_same values[index], item }
+      end
+    end
+  end
+
   def test_whole_batch_serialization_and_partial_flush
     %i[queue pipe].product(%i[marshal json]).each do |network, serializer|
       results = Queue.new
