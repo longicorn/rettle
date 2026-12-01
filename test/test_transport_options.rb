@@ -4,6 +4,39 @@ require_relative 'test_helper'
 require 'timeout'
 
 class TransportOptionsTest < Minitest::Test
+  def test_whole_batch_serialization_and_partial_flush
+    %i[queue pipe].product(%i[marshal json]).each do |network, serializer|
+      results = Queue.new
+      pipeline = build_pipeline do |e|
+        e.task(:extract, :source) do |t|
+          first = { 'items' => [] }
+          t.send(first, metadata: { 'tag' => 'ok' })
+          first['items'] << 1
+          t.send({ 'items' => [2] })
+          t.send({ 'items' => [3] })
+        end
+        e.task(:load, :sink) { |t| t.each_recv { |m| results << [m.raw, m.from, m.metadata] } }
+      end
+      Timeout.timeout(5) { pipeline.run(network: network, serializer: serializer, batch_size: 2, batch_serialization: true, reporter: Rettle::Reporter::Base.new) }
+      assert_equal [[{ 'items' => [1] }, 'source', { 'tag' => 'ok' }],
+                    [{ 'items' => [2] }, 'source', {}], [{ 'items' => [3] }, 'source', {}]], 3.times.map { results.pop }
+    end
+  end
+
+  def test_whole_batch_fan_out_is_independent
+    %i[queue pipe].each do |network|
+      changed = Queue.new
+      observed = Queue.new
+      pipeline = build_pipeline do |e|
+        e.task(:extract, :source, to: [:a, :b]) { |t| t.send({ 'items' => [] }) }
+        e.task(:load, :a, to: []) { |t| t.each_recv { |m| m['items'] << 1; changed << true } }
+        e.task(:load, :b, to: []) { |t| t.each_recv { |m| changed.pop; observed << m['items'] } }
+      end
+      Timeout.timeout(5) { pipeline.run(network: network, batch_size: 2, batch_serialization: true, reporter: Rettle::Reporter::Base.new) }
+      assert_equal [], observed.pop
+    end
+  end
+
   def test_none_shares_payload_and_supports_unserializable_objects
     [1, 2].each do |batch_size|
       release = Queue.new
@@ -65,7 +98,7 @@ class TransportOptionsTest < Minitest::Test
   end
 
   def test_worker_fan_in_and_targeted_fan_out
-    %i[queue pipe].each do |network|
+    %i[queue pipe].product([false, true]).each do |network, whole|
       received = Queue.new
       pipeline = build_pipeline do |e|
         e.task(:extract, :source, workers: 3, to: [:a, :b]) do |t|
@@ -75,7 +108,7 @@ class TransportOptionsTest < Minitest::Test
         e.task(:load, :a, to: []) { |t| t.each_recv { |m| received << [:a, m.raw] } }
         e.task(:load, :b, to: []) { |t| t.each_recv { |m| received << [:b, m.raw] } }
       end
-      Timeout.timeout(5) { pipeline.run(network: network, batch_size: 4, reporter: Rettle::Reporter::Base.new) }
+      Timeout.timeout(5) { pipeline.run(network: network, batch_size: 4, batch_serialization: whole, reporter: Rettle::Reporter::Base.new) }
       items = 18.times.map { received.pop }
       assert_equal 15, items.count { |target, _| target == :a }
       assert_equal 3, items.count { |target, value| target == :b && value == { "value" => 10 } }
@@ -83,14 +116,14 @@ class TransportOptionsTest < Minitest::Test
   end
 
   def test_failure_discards_unflushed_batch
-    %i[queue pipe].each do |network|
+    %i[queue pipe].product([false, true]).each do |network, whole|
       received = Queue.new
       pipeline = build_pipeline do |e|
         e.task(:extract, :source) { |t| t.send(1); raise 'failure' }
         e.task(:load, :sink) { |t| t.each_recv { |m| received << m.raw } }
       end
       assert_raises(RuntimeError) do
-        Timeout.timeout(5) { pipeline.run(network: network, batch_size: 10, logger: Logger.new(File::NULL), reporter: Rettle::Reporter::Base.new) }
+        Timeout.timeout(5) { pipeline.run(network: network, batch_size: 10, batch_serialization: whole, logger: Logger.new(File::NULL), reporter: Rettle::Reporter::Base.new) }
       end
       assert received.empty?
     end
@@ -101,5 +134,6 @@ class TransportOptionsTest < Minitest::Test
     assert_raises(ArgumentError) { pipeline.run(batch_size: 0) }
     assert_raises(ArgumentError) { pipeline.run(serializer: :unknown) }
     assert_raises(ArgumentError) { pipeline.run(serializer: :none, network: :pipe) }
+    assert_raises(ArgumentError) { pipeline.run(batch_serialization: :yes) }
   end
 end
