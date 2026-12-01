@@ -78,7 +78,7 @@ p (even + odd).sort # => [["even", 2], ["even", 4], ["odd", 1], ["odd", 3]]
 
 Here `source` selects `even` or `odd` for each value. Each load task emits pairs containing its name and received values; the diagram shows the paths and task results. `to: []` keeps `even` terminal instead of connecting it to the next definition, `odd`.
 
-Task parameters are copied and frozen. Sent messages are copied using `Marshal`, so their payloads must be serializable. Ruby blocks can access captured variables and shared state: authors must avoid unsafe sharing or synchronize it. `network: :queue` and `network: :pipe` select the channel transport; workers currently run as threads.
+Task parameters are copied and frozen. By default, sent messages are copied using `Marshal`, so their payloads must be Marshal-compatible. `run(serializer: :json)` opts into JSON conversion, which can change types and hash keys. `run(serializer: :none)` passes shared references without snapshots on `network: :queue` only; callers must coordinate mutations. `batch_serialization: true` serializes batches together but buffers mutable references until flush; keep sent data unchanged until the producer finishes. Task parameters and emitted results still use Marshal; see the [serializer compatibility guide](docs/network/spec.md#22-serializer-selection-and-compatibility). Ruby blocks can access captured variables and shared state: authors must avoid unsafe sharing or synchronize it. `network: :queue` and `network: :pipe` select the channel transport; workers currently run as threads.
 
 ### Fan-in: merge multiple sources
 

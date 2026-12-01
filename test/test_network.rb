@@ -59,7 +59,7 @@ class NetworkTest < Minitest::Test
   def test_truncated_frame
     channel = Rettle::Network.new(type: :pipe)
     reader, writer = channel.instance_variable_get(:@channel)
-    writer.write("10\n12")
+    writer.write([10].pack('N') + '12')
     writer.close
     assert_raises(Rettle::Network::ProtocolError) { channel.read }
     assert reader.closed?
@@ -70,14 +70,23 @@ class NetworkTest < Minitest::Test
   def test_invalid_marshaled_regexp_closes_reader
     channel = Rettle::Network.new(type: :pipe)
     reader, writer = channel.instance_variable_get(:@channel)
-    payload = "\x04\x08/\x08(?+\x00".b.unpack1('h*')
-    writer.write("#{payload.bytesize}\n#{payload}")
+    payload = "\x04\x08/\x08(?+\x00".b
+    writer.write([payload.bytesize].pack('N') + payload)
     writer.close
     assert_raises(Rettle::Network::ProtocolError) { channel.read }
     assert reader.closed?
   ensure
     writer&.close unless writer&.closed?
     reader&.close unless reader&.closed?
+  end
+
+  def test_partial_binary_header
+    channel = Rettle::Network.new(type: :pipe)
+    reader, writer = channel.instance_variable_get(:@channel)
+    writer.write("\x00\x01")
+    writer.close
+    assert_raises(Rettle::Network::ProtocolError) { channel.read }
+    assert reader.closed?
   end
 
   def test_writes_after_close_raise_closed_channel_error

@@ -30,9 +30,13 @@ class Rettle
 
     private
 
-    def execute(network: :queue, queue_size: 256, logger: nil, reporter: nil, context: {})
+    def execute(network: :queue, queue_size: 256, serializer: :marshal, batch_size: 1, batch_serialization: false, logger: nil, reporter: nil, context: {})
       raise ArgumentError, "unsupported transport: #{network.inspect}" unless %i[queue pipe].include?(network)
       raise ArgumentError, 'queue_size must be positive' unless queue_size.is_a?(Integer) && queue_size.positive?
+      raise ArgumentError, 'batch_size must be positive' unless batch_size.is_a?(Integer) && batch_size.positive?
+      raise ArgumentError, 'batch_serialization must be true or false' unless [true, false].include?(batch_serialization)
+      TransportCodec.new(serializer)
+      raise ArgumentError, 'serializer :none requires network: :queue' if serializer == :none && network != :queue
       logger ||= Rettle.logger || Rettle.default_logger
       log = lambda do |level, &message|
         logger.public_send(level, &message)
@@ -101,7 +105,7 @@ class Rettle
           log.call(:debug) { "[Rettle] Starting worker ##{index} for #{definition.type}:#{definition.name}" }
           worker = Task.new(type: definition.type, name: definition.name, params: definition.params,
                             watchdog_fd: nil, logger: logger, network: :queue, worker_index: index, pipeline: true)
-          worker.configure_pipeline(channels[definition.name], definition.targets.to_h { |name| [name, channels[name]] }, transport: network, emit: ->(data) { emitted_lock.synchronize { emitted.fetch(definition.name) << data } })
+          worker.configure_pipeline(channels[definition.name], definition.targets.to_h { |name| [name, channels[name]] }, transport: network, serializer: serializer, batch_size: batch_size, batch_serialization: batch_serialization, emit: ->(data) { emitted_lock.synchronize { emitted.fetch(definition.name) << data } })
           threads << Thread.new do
             begin
             ready << true
@@ -113,6 +117,7 @@ class Rettle
             begin
               gate.pop
               definition.block&.call(worker)
+              worker.flush_pipeline
               status = :success
             rescue Exception => e
               status, error = :failed, e

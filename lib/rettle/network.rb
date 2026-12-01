@@ -51,19 +51,18 @@ class Rettle
         fd = @channel[0]
         raise CancelledError, "channel cancelled" if @cancelled
         return nil if fd.closed?
-        header = fd.gets
+        header = fd.read(4)
         unless header
           raise CancelledError, "channel cancelled" if @cancelled
           fd.close
           return nil
         end
-        raise ProtocolError, "invalid frame header" unless header.match?(/\A[0-9]+\n\z/)
-        size = header.to_i
+        raise ProtocolError, "truncated frame header" unless header.bytesize == 4
+        size = header.unpack1("N")
         payload = fd.read(size)
         raise ProtocolError, "truncated frame" unless payload && payload.bytesize == size
-        raise ProtocolError, "invalid frame payload" unless payload.match?(/\A(?:[0-9a-f]{2})+\z/)
         begin
-          Marshal.load([payload].pack("h*"))
+          Marshal.load(payload)
         rescue StandardError => e
           raise ProtocolError, "invalid serialized payload: #{e.message}"
         end
@@ -88,11 +87,10 @@ class Rettle
       raise ArgumentError, "nil is reserved for end of stream" if data.nil?
       case @type
       when :pipe
-        mdata = Marshal.dump(data).unpack("h*")[0]
+        mdata = Marshal.dump(data)
+        raise ArgumentError, "frame too large" if mdata.bytesize > 0xffff_ffff
         fd = @channel[1]
-        fd.write mdata.size
-        fd.write "\n"
-        fd.flush
+        fd.write [mdata.bytesize].pack("N")
         fd.write mdata
         fd.flush
       when :queue
