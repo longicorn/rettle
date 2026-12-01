@@ -88,12 +88,13 @@ class Rettle
       overall[:max] = [overall[:max], end_to_end].compact.max
     end
 
-    def configure_pipeline(input, outputs, transport:, emit:, serializer: :marshal, batch_size: 1)
+    def configure_pipeline(input, outputs, transport:, emit:, serializer: :marshal, batch_size: 1, batch_serialization: false)
       @pipeline_input, @pipeline_outputs = input, outputs
       @pipeline_transport = transport
       @pipeline_emit = emit
       @pipeline_codec = TransportCodec.new(serializer)
-      @legacy_transport = serializer == :marshal && batch_size == 1
+      @legacy_transport = serializer == :marshal && batch_size == 1 && !batch_serialization
+      @batch_serialization = batch_serialization
       @batch_size = batch_size
       @outbound_batches = Hash.new { |hash, key| hash[key] = [] }
       @inbound_batch = []
@@ -104,17 +105,23 @@ class Rettle
       while @inbound_batch.empty?
         batch = @pipeline_input.pop
         return nil if batch.nil?
-        @inbound_batch = batch
+        @inbound_batch = @batch_serialization ? @pipeline_codec.load(batch) : batch
       end
-      @pipeline_codec.load(@inbound_batch.shift).first
+      item = @inbound_batch.shift
+      @batch_serialization ? item : @pipeline_codec.load(item).first
     end
 
     def flush_pipeline
       @outbound_batches.each do |target, batch|
         next if batch.empty?
-        @pipeline_outputs.fetch(target).push(batch.dup)
-        batch.clear
+        flush_pipeline_target(target, batch)
       end
+    end
+
+    def flush_pipeline_target(target, batch)
+      payload = @batch_serialization ? @pipeline_codec.dump(batch) : batch.dup
+      @pipeline_outputs.fetch(target).push(payload)
+      batch.clear
     end
 
     def send(data, to: nil, origin: nil, metadata: nil)
@@ -134,13 +141,12 @@ class Rettle
           snapshot = Marshal.dump(message)
           targets.each { |target| @pipeline_outputs.fetch(target).push(Marshal.load(snapshot)) }
         elsif !targets.empty?
-          snapshot = @pipeline_codec.dump([message])
+          snapshot = @batch_serialization ? message : @pipeline_codec.dump([message])
           targets.each do |target|
             batch = @outbound_batches[target]
             batch << snapshot
             if batch.size >= @batch_size
-              @pipeline_outputs.fetch(target).push(batch.dup)
-              batch.clear
+              flush_pipeline_target(target, batch)
             end
           end
         end
