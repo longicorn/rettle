@@ -11,7 +11,9 @@ class Rettle
     end
 
     def dump(messages)
-      return messages if @name == :none
+      # The caller reuses its batch buffer after publishing. Preserve shared
+      # message references while giving the receiver its own container.
+      return messages.dup if @name == :none
       return Marshal.dump(messages) if @name == :marshal
       JSON.generate(messages.map do |m|
         [m.raw, m.from, m.origin, m.hops, m.timestamp.to_r.to_s, m.metadata, m.sent_at.to_r.to_s]
