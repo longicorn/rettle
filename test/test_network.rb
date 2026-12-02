@@ -4,6 +4,90 @@ require_relative 'test_helper'
 require 'timeout'
 
 class NetworkTest < Minitest::Test
+  def test_worker_pool_round_robin_skips_full_receivers_and_waits
+    %i[queue pipe].each do |type|
+      pool = Rettle::Network::WorkerPool.new(type: type, queue_size: 1, workers: 2)
+      first, second = pool.reader(0), pool.reader(1)
+      pool.push(:a)
+      pool.push(:b)
+      assert_equal :a, first.pop
+      pool.push(:c) # worker 1 is full, so worker 0 receives again
+      started = Queue.new
+      sender = Thread.new { started << true; pool.push(:d) }
+      started.pop
+      assert_equal :b, second.pop
+      Timeout.timeout(2) { sender.value }
+      assert_equal :c, first.pop
+      assert_equal :d, second.pop
+      pool.close
+      assert_nil first.pop
+      assert_nil second.pop
+    ensure
+      pool&.close_reader
+      sender&.kill
+      sender&.join
+    end
+  end
+
+  def test_retired_worker_is_skipped_and_pending_work_is_not_silently_lost
+    %i[queue pipe].each do |type|
+      pool = Rettle::Network::WorkerPool.new(type: type, queue_size: 2, workers: 2)
+      first, second = pool.reader(0), pool.reader(1)
+      first.retire
+      pool.push(:value)
+      assert_equal :value, second.pop
+      pool.push(:pending)
+      assert_raises(Rettle::Network::ClosedChannelError) { second.retire }
+      assert_raises(Rettle::Network::ClosedChannelError) { pool.push(:extra) }
+    ensure
+      pool&.close_reader
+      pool&.close
+    end
+  end
+
+  def test_cancellation_unblocks_a_sender_waiting_for_capacity
+    %i[queue pipe].each do |type|
+      pool = Rettle::Network::WorkerPool.new(type: type, queue_size: 1, workers: 1)
+      pool.push(:first)
+      started = Queue.new
+      sender = Thread.new do
+        started << true
+        pool.push(:second)
+      rescue Rettle::Network::ClosedChannelError
+        :closed
+      end
+      started.pop
+      pool.close_reader
+      assert_equal :closed, Timeout.timeout(2) { sender.value }
+    ensure
+      pool&.close_reader
+      pool&.close
+      sender&.kill
+      sender&.join
+    end
+  end
+
+  def test_explicit_worker_waits_instead_of_falling_back
+    %i[queue pipe].each do |type|
+      pool = Rettle::Network::WorkerPool.new(type: type, queue_size: 1, workers: 2)
+      first, second = pool.reader(0), pool.reader(1)
+      pool.push(:first, worker: 0)
+      started = Queue.new
+      sender = Thread.new { started << true; pool.push(:next, worker: 0) }
+      started.pop
+      assert_equal :first, first.pop
+      Timeout.timeout(2) { sender.value }
+      assert_equal :next, first.pop
+      pool.close
+      assert_nil second.pop
+    ensure
+      pool&.close_reader
+      pool&.close
+      sender&.kill
+      sender&.join
+    end
+  end
+
   def test_transports_drain_and_reject_nil
     [:queue, :pipe].each do |type|
       channel = Rettle::Network.new(type: type)

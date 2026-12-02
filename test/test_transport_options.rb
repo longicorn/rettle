@@ -4,6 +4,64 @@ require_relative 'test_helper'
 require 'timeout'
 
 class TransportOptionsTest < Minitest::Test
+  def test_explicit_worker_routing_with_batching_and_both_transports
+    %i[queue pipe].product([1, 3], [false, true]).each do |network, batch_size, whole|
+      received = Queue.new
+      pipeline = build_pipeline do |e|
+        e.task(:extract, :source) do |t|
+          5.times { |i| t.send(i, worker: i % 2) }
+        end
+        e.task(:load, :sink, workers: 2) do |t|
+          t.each_recv { |m| received << [m.raw, t.worker_index] }
+        end
+      end
+      Timeout.timeout(5) do
+        pipeline.run(network: network, batch_size: batch_size, batch_serialization: whole,
+                     reporter: Rettle::Reporter::Base.new)
+      end
+      assert_equal (0...5).map { |i| [i, i % 2] }, 5.times.map { received.pop }.sort
+    end
+  end
+
+  def test_same_worker_and_invalid_index
+    observed = Queue.new
+    pipeline = build_pipeline do |e|
+      e.task(:extract, :source, workers: 2) { |t| t.send(t.worker_index, worker: :same) }
+      e.task(:load, :sink, workers: 2) { |t| t.each_recv { |m| observed << [m.raw, t.worker_index] } }
+    end
+    Timeout.timeout(5) { pipeline.run(reporter: Rettle::Reporter::Base.new) }
+    assert_equal [[0, 0], [1, 1]], 2.times.map { observed.pop }.sort
+    invalid = build_pipeline do |e|
+      e.task(:extract, :source) { |t| t.send(1, worker: 2) }
+      e.task(:load, :sink, workers: 2) { |t| t.each_recv {} }
+    end
+    assert_raises(ArgumentError) do
+      Timeout.timeout(5) { invalid.run(logger: Logger.new(File::NULL), reporter: Rettle::Reporter::Base.new) }
+    end
+  end
+
+  def test_multiple_producers_and_workers_deliver_all_values
+    %i[queue pipe].product([1, 3]).each do |network, batch_size|
+      received = Queue.new
+      counter = Queue.new
+      2.times { |i| counter << i }
+      pipeline = build_pipeline do |e|
+        e.task(:extract, :source, workers: 2) do |t|
+          producer = counter.pop
+          20.times { |i| t.send([producer, i]) }
+        end
+        e.task(:load, :sink, workers: 2) { |t| t.each_recv { |m| received << m.raw } }
+      end
+      Timeout.timeout(5) do
+        pipeline.run(network: network, queue_size: 1, batch_size: batch_size,
+                     reporter: Rettle::Reporter::Base.new)
+      end
+      assert_equal (0...2).flat_map { |p| (0...20).map { |i| [p, i] } }.sort,
+                   40.times.map { received.pop }.sort
+      assert received.empty?
+    end
+  end
+
   def test_none_whole_batches_deliver_all_items_to_each_target
     [1, 2, 10].each do |batch_size|
       gates = { a: Queue.new, b: Queue.new }
