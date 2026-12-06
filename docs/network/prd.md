@@ -7,7 +7,7 @@
 ### 1.1 Overview
 The Network subsystem (`Rettle::Network`) provides a unified, transport-agnostic communication and routing layer for the Rettle ETL framework. It abstracts data exchange between pipeline stages (`extract`, `transform`, `load`), enabling isolated tasks to stream data seamlessly across thread boundaries, process boundaries, or future network boundaries.
 
-Under Rettle's declarative DSL architecture, the network subsystem decouples pipeline topology wiring (ahead-of-time DAG resolution, fan-in multiplexing, fan-out routing) and execution mechanics (task worker pools, competing consumers) from task-internal processing logic.
+Under Rettle's declarative DSL architecture, the network subsystem decouples pipeline topology wiring (ahead-of-time DAG resolution, fan-in multiplexing, fan-out routing) and execution mechanics (task worker pools, per-worker round-robin dispatch) from task-internal processing logic.
 
 ### 1.2 Architectural Vision
 While Rettle's current baseline uses thread workers and supports in-memory queue and pipe channels, `Rettle::Network` is deliberately architected not to be restricted to local environments:
@@ -29,7 +29,7 @@ While Rettle's current baseline uses thread workers and supports in-memory queue
 * **Unified Transport Interface**: Standardized channel API (`read`, `write`, `close`, `close_reader`) backing `Task#send` and `Task#each_recv`.
 * **Supported Transports**:
   * **Thread Transport (`:queue`)**: In-memory streaming backed by `Thread::SizedQueue` with bounded buffer capacity (default: 256) ; direct channel operations pass references, while declarative task sends snapshot messages.
-  * **Pipe Transport (`:pipe`)**: `IO.pipe` with length-prefixed, hex-encoded `Marshal` framing. Current workers remain threads; process workers are not implemented.
+  * **Pipe Transport (`:pipe`)**: `IO.pipe` with binary length-prefixed `Marshal` framing. Current workers remain threads; process workers are not implemented.
 * **Ahead-of-Time Channel Wiring & Multi-Target Topology**:
   * **Fan-In (Multiplexing)**: Multiple upstream tasks or worker threads write into a shared inbound downstream channel.
   * **Fan-Out (Targeted Routing & Broadcasting)**: Tasks connected to multiple downstream targets route messages conditionally via `task.send(data, to: 'target')` or broadcast to all downstream targets via `task.send(data)`.
@@ -37,13 +37,13 @@ While Rettle's current baseline uses thread workers and supports in-memory queue
 * **Transparent Message Wrapping (`Rettle::Message`)**:
   * Transparent delegation to application payloads via `SimpleDelegator` (e.g., `data[:field]`, `data.id`).
   * Explicit provenance and metadata exposure (`data.from` identifying the sending task name, `data.raw` providing the underlying payload).
-* **Worker Pools & Competing Consumers**:
-  * Channel sharing across multiple worker threads belonging to the same task definition (`workers: N`).
-  * Workers pull concurrently from the task's shared inbound channel (work-stealing) with automatic load balancing.
+* **Worker Pools & Per-Worker Round-Robin Dispatch**:
+  * Bounded input channel per worker (`queue` or `pipe`, capacity `queue_size` channel units per worker) for tasks configured with `workers: N`.
+  * Round-robin available-channel dispatch skipping full channels; senders wait when all are full.
 * **Coordinated EOF & Lifecycle Management**:
   * Reference-counted upstream producer tracking for fan-in and worker pools.
   * Stream EOF (`nil`) is delivered to downstream consumers only when *all* upstream producers connected to that channel have completed successfully. If any upstream producer fails or aborts, EOF is withheld and downstream channels are cancelled.
-  * Clean wake-up and teardown for all competing consumer threads upon channel closure or cancellation.
+  * Workers drain accepted units before normal EOF; cancellation discards pending work and wakes waiting senders and readers cleanly.
 * **Backpressure & Resource Safety**:
   * Strict channel bounds preventing unbounded buffer growth.
   * Deterministic descriptor and queue closure preventing deadlocks and memory leaks.
@@ -53,7 +53,7 @@ While Rettle's current baseline uses thread workers and supports in-memory queue
   * Explicit reader cancellation semantics: readers on cancelled channels are unblocked and aborted rather than receiving normal EOF (`nil`), preventing downstream tasks from executing post-stream actions on partial streams.
   * Explicit error classes: `Rettle::Network::ClosedChannelError` and `Rettle::Network::ProtocolError`.
 
-### 2.3 Out of Scope (Current Baseline)
+### 2.3 Out of Scope
 * External message brokers (e.g., Apache Kafka, RabbitMQ).
 * Distributed consensus protocols (e.g., Raft, Paxos).
 * Dynamic service discovery and mesh networking.
@@ -64,18 +64,18 @@ While Rettle's current baseline uses thread workers and supports in-memory queue
 
 | Capability | Solution Feature | Target Environment | Priority |
 | :--- | :--- | :--- | :--- |
-| **In-Memory Streaming** | `SizedQueue` channel with bounded capacity (256) | Multi-threaded local tasks | High (Baseline) |
-| **Pipe Streaming** | `IO.pipe` channel with length-prefixed hex Marshal payload | Thread workers | High (Baseline) |
-| **Ahead-of-Time Wiring** | Graph-level channel instantiation based on `to:` declarations | All environments | High (Baseline) |
-| **Fan-In Multiplexing** | Shared inbound channel receiving from multiple upstream producers | Multi-producer topologies | High (Baseline) |
-| **Fan-Out Routing** | Conditional routing (`to:`) and full downstream broadcasting | Multi-consumer topologies | High (Baseline) |
-| **Message Encapsulation** | `Rettle::Message` transparent wrapper with `.from` and `.raw` | All channel transmissions | High (Baseline) |
-| **Worker Pool Balancing** | Shared inbound channel with competing consumer work-stealing | High-throughput tasks (`workers: N`) | High (Baseline) |
-| **Coordinated EOF** | Producer reference counting ensuring EOF only after all writers finish | Multiplexed / Pooled channels | High (Baseline) |
-| **Backpressure Control** | Bounded channel buffers suspending upstream writes when full | High-volume streaming | High (Baseline) |
-| **Channel Contracts & Errors** | `ClosedChannelError`, `ProtocolError`, reader cancellation | Robust stream supervision | High (Baseline) |
+| **In-Memory Streaming** | `SizedQueue` channel with bounded capacity (256) | Multi-threaded local tasks | High |
+| **Pipe Streaming** | `IO.pipe` channel with binary length-prefixed Marshal framing | Thread workers | High |
+| **Ahead-of-Time Wiring** | Graph-level channel instantiation based on `to:` declarations | All environments | High |
+| **Fan-In Multiplexing** | Shared inbound routing receiving from multiple upstream producers | Multi-producer topologies | High |
+| **Fan-Out Routing** | Conditional routing (`to:`) and full downstream broadcasting | Multi-consumer topologies | High |
+| **Message Encapsulation** | `Rettle::Message` transparent wrapper with `.from` and `.raw` | All channel transmissions | High |
+| **Worker Pool Dispatch** | Per-worker bounded input channels with round-robin available-channel dispatch | High-throughput tasks (`workers: N`) | High |
+| **Coordinated EOF** | Producer reference counting ensuring EOF only after all writers finish | Multiplexed / Pooled channels | High |
+| **Backpressure Control** | Bounded channel buffers suspending upstream writes when full | High-volume streaming | High |
+| **Channel Contracts & Errors** | `ClosedChannelError`, `ProtocolError`, reader cancellation | Robust stream supervision | High |
+| **Batching & Fast Serializers** | Opt-in `batch_size`, `batch_serialization`, and `JSON` serializer | High-throughput pipelines | Medium |
 | **Remote Socket Transport** | TCP/TLS socket transport for distributed task execution | Multi-node / Cloud instances | Medium (Roadmap) |
-| **Direct Binary Framing** | Big-endian binary length prefixing eliminating hex conversion | High-throughput optimization | Medium (Roadmap) |
 
 ---
 
@@ -94,17 +94,21 @@ flowchart TD
 
     subgraph NetworkLayer ["Rettle::Network Channel & Routing Layer"]
         direction TB
-        Router["Ahead-of-Time Channel Router<br/>(Fan-In Multiplexer / Fan-Out Dispatcher)"]
+        Router["Ahead-of-Time Channel Router<br/>(Fan-In / Fan-Out & Round-Robin Worker Dispatch)"]
         MsgWrap["Message Envelope<br/>Rettle::Message.new(data, from: task_name)"]
 
-        subgraph ChannelInstance ["Task Inbound Channel (:queue or :pipe)"]
-            Buf["Bounded Buffer / Pipe (Capacity: 256)"]
+        subgraph WorkerChannels ["Per-Worker Bounded Channels (:queue or :pipe, Capacity: queue_size)"]
+            Buf1["Worker 1 Channel"]
+            Buf2["Worker 2 Channel"]
+            Buf3["Worker 3 Channel"]
             Coord["Producer Ref-Counter / EOF Coordinator"]
         end
 
         Router --> MsgWrap
-        MsgWrap --> Buf
-        Coord -.->|Closes upon all producers finished| Buf
+        MsgWrap -->|Round-Robin Available| Buf1
+        MsgWrap -->|Round-Robin Available| Buf2
+        MsgWrap -->|Round-Robin Available| Buf3
+        Coord -.->|Closes upon all producers finished| WorkerChannels
     end
 
     subgraph Downstream ["Downstream Task Worker Pool ('transform', workers: 3)"]
@@ -116,9 +120,9 @@ flowchart TD
 
     U1 --> Router
     U2 --> Router
-    Buf -->|Competing Consumers / Work-Stealing| W1
-    Buf -->|Competing Consumers / Work-Stealing| W2
-    Buf -->|Competing Consumers / Work-Stealing| W3
+    Buf1 --> W1
+    Buf2 --> W2
+    Buf3 --> W3
 ```
 
 ### 4.2 Supported Transports
@@ -177,15 +181,16 @@ To provide provenance and routing metadata without forcing task logic to manuall
   ```
 * **Integrity Across Serialization**: For `:pipe` transports, `Rettle::Message` objects are fully serialized and reconstituted with `.from` and metadata intact across process boundaries.
 
-### 4.5 Task Worker Pools & Competing Consumers
+### 4.5 Task Worker Pools & Per-Worker Round-Robin Dispatch
 
-1. **Shared Inbound Channel**:
-   * For tasks configured with `workers: N` (or `workers: :cpu`), all $N$ worker threads share the single inbound `Rettle::Network` channel assigned to that task.
-2. **Competing Consumers (Work-Stealing)**:
-   * Workers execute identical task execution blocks and concurrently invoke `read` on the shared channel via `task.each_recv`.
-   * The underlying transport (`Thread::SizedQueue` or synchronized pipe reader) guarantees that each message is consumed by exactly one available worker, naturally balancing workload without centralized dispatching.
+1. **Per-Worker Bounded Input Channels**:
+   * For tasks configured with `workers: N` (or `workers: :cpu`), Network maintains a bounded input channel (`queue` or `pipe`) per worker, with capacity `queue_size` channel units per worker (with batching, one unit is a batch).
+2. **Round-Robin Available-Channel Dispatch**:
+   * Dispatch selects an available worker channel in round-robin order, skipping full channels; senders wait when all channels are full.
+   * With batching, dispatch selects a worker per batch, and a producer's partial batch is flushed on successful completion.
+   * Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection (`to:`) and broadcast semantics remain unchanged.
 3. **Multi-Worker Topologies**:
-   * Seamlessly supports `1:N` distribution (single extractor feeding a pool of transformers), `N:M` processing (parallel transformers feeding parallel aggregators), and `N:1` collection (parallel transformers feeding a single database loader).
+   * Supports `1:N` distribution (single extractor feeding a pool of transformers), `N:M` processing (parallel transformers feeding parallel aggregators), and `N:1` collection (parallel transformers feeding a single database loader).
 
 ### 4.6 Lifecycle Management & Coordinated EOF Termination
 
@@ -197,10 +202,10 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
    * The downstream channel decrements its active producer counter.
    * Only when the active producer counter reaches zero without failure does the channel execute its actual writer `close`.
    * If any upstream producer fails or encounters an unhandled exception, normal channel closure is aborted. EOF is not delivered; instead, downstream channels are cancelled.
-3. **Competing Consumer Termination vs. Abort**:
-   * For `:queue` transports, successful `SizedQueue#close` causes waiting worker threads in the pool to receive `nil` once queued items are drained, allowing all $N$ worker threads to exit cleanly upon normal EOF.
+3. **Worker Termination vs. Abort**:
+   * For `:queue` transports, successful `SizedQueue#close` causes each worker thread in the pool to drain accepted units before receiving `nil` (normal EOF) and exiting cleanly.
    * For `:pipe` transports, closing the write file descriptor upon successful completion delivers `EOFError` to readers once buffered bytes are consumed, signaling `nil` (EOF) to consumers.
-   * Upon cancellation (`close_reader`), waiting and subsequent reader operations are aborted immediately, preventing consumers from treating truncated input as successful completion.
+   * Upon cancellation (`close_reader`), pending work is discarded and waiting/subsequent reader operations are aborted immediately, preventing consumers from treating truncated input as successful completion.
 
 ### 4.7 Channel Contract, Validation & Error Handling
 
@@ -225,7 +230,7 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
 * **Kernel Pipe Backpressure**: For `:pipe`, operating system pipe buffer limits naturally suspend upstream write calls until the downstream OS process consumes data.
 
 ### 5.3 Concurrency & Thread-Safety
-* **Multiplexing Integrity**: Multiple concurrent threads writing to a shared inbound queue or reading from a shared consumer queue must not suffer race conditions or corrupted message boundaries.
+* **Multiplexing Integrity**: Multiple concurrent threads writing to per-worker bounded channels must not suffer race conditions or corrupted message boundaries.
 * **Deterministic EOF Synchronization**: Atomic reference counting must ensure downstream channels never close prematurely during fan-in or multi-worker execution, and withhold EOF upon failure.
 
 ### 5.4 Fault Tolerance & Cleanup
@@ -240,8 +245,5 @@ In multiplexed (Fan-In) and multi-worker pipelines, closing a channel prematurel
    * Senders connect via TCP sockets; receiver tasks bind listening servers.
 2. **Unix Domain Socket Transport (`:unix`)**:
    * Provides high-performance IPC between independent processes on the same host without requiring a shared process parent hierarchy.
-3. **Direct Binary Length-Prefix Framing**:
-   * Replaces hexadecimal conversion (`pack("h*")` / `unpack("h*")`) with direct fixed-width big-endian binary length headers.
-   * Halves payload byte volume on the wire and eliminates hex encoding CPU overhead in high-throughput pipelines.
-4. **Opt-In Fast Serializers & Batching**:
-   * Allows workloads with compatible data types to opt into faster serializers (`JSON`, `MessagePack`) and `batch_size` buffering while keeping `Task#send` / `Task#each_recv` item-level APIs and data-independence guarantees intact (see [Technical Spec](spec.md)).
+3. **Additional Serializers (e.g., `MessagePack`)**:
+   * Extends `Rettle::TransportCodec` with additional compact binary serializers beyond `Marshal` and `JSON` when needed (see [Technical Spec](spec.md)).

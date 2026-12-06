@@ -1,8 +1,5 @@
 # Product Requirements Document (PRD) - Rettle
 
-> **Worker dispatch update (2026-12-03):** The former shared-channel competing-consumer design described below is superseded. Network maintains a bounded input channel per worker and selects an available channel in round-robin order, skipping full channels; senders wait when all are full. This applies to queue and pipe. Capacity is `queue_size` channel units per worker; with batching, one unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion. Workers drain accepted units before normal EOF; cancellation discards pending work. Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection and broadcast semantics are unchanged.
-
-
 [日本語 (Japanese)](prd.ja.md)
 
 ## 1. Product Overview & Background
@@ -22,7 +19,7 @@ Individual developers and small engineering teams face significant friction when
 Rettle addresses these challenges by providing:
 * **Declarative Ruby DSL & Task Isolation**: An idiomatic pipeline definition via `Rettle.new` and `etl.task` that decouples topology from execution logic. Task blocks receive `task` for data flow and configuration; Ruby closures can access outer state, so authors must manage shared state safely.
 * **Ahead-of-Time DAG Topology & Flexible Routing**: Declarative topology via `to:` options on task definitions supporting fan-in and fan-out, as well as automatic sequential wiring based on definition order when `to:` is omitted.
-* **Task Worker Pools & Automatic Load Balancing**: Horizontal scaling of individual tasks via `workers: N` (or `workers: :cpu`). The runtime handles automatic work-stealing distribution (`1:N`, `N:M`) and aggregation (`N:1`) over shared task channels without sender-side routing complexity.
+* **Task Worker Pools & Round-Robin Dispatch**: Horizontal scaling of individual tasks via `workers: N` (or `workers: :cpu`). Network maintains a bounded input channel per worker and dispatches units in round-robin order to available channels (`1:N`, `N:M`) as well as aggregating into single-worker tasks (`N:1`) without sender-side routing complexity.
 * **Transparent Message Wrapping**: Seamless message encapsulation that exposes pipeline metadata (such as source task identity via `.from`) while delegating payload operations transparently to the underlying data object.
 * **Built-in Concurrency**: Thread-based concurrent execution of pipeline stages for I/O-bound workloads. Process and Ractor workers require future design.
 * **Built-in Routine Helpers**: Standardized helpers for recurring tasks, such as remote file downloading, decompression (e.g., ZIP), encoding normalization, and bulk database inserts.
@@ -40,7 +37,7 @@ Rettle addresses these challenges by providing:
 * Declarative pipeline definition via `Rettle.new` and `etl.task(...)`.
 * Decoupled task execution using explicit block parameters (`task.send`, `task.each_recv`).
 * Ahead-of-time DAG topology resolution supporting linear chains, fan-in (multiplexing), and fan-out (targeted routing and broadcasting).
-* Task worker pools (`workers: N`, `workers: :cpu`) with automatic load balancing and aggregation across arbitrary worker topologies (`1:N`, `N:M`, `N:1`).
+* Task worker pools (`workers: N`, `workers: :cpu`) with per-worker bounded input channels and round-robin available-channel dispatch across arbitrary worker topologies (`1:N`, `N:M`, `N:1`).
 * Transparent message wrapping preserving payload access while exposing metadata (e.g., `.from`, `.raw`).
 * Ingestion and transformation of file-based data sources (e.g., CSV, TSV, JSON) into relational databases.
 * Thread-based pipeline execution with backpressure over pipes (`IO.pipe`) or bounded queues (`SizedQueue`); the transport does not select the worker execution model.
@@ -59,7 +56,7 @@ Rettle addresses these challenges by providing:
 | :--- | :--- | :--- |
 | Coupled pipeline wiring and task logic | Declarative DSL (`Rettle.new`, `to:` syntax, auto-connect) and task execution blocks decoupled from topology | High |
 | Complex routing & multi-source/destination pipelines | Ahead-of-time DAG resolution supporting fan-in and fan-out routing (`task.send(data, to: ...)` / broadcast) | High |
-| Single-worker bottlenecks in CPU/IO intensive tasks | Task worker pools (`workers:`) with automatic competing-consumer dispatch and aggregation (`1:N`, `N:M`, `N:1`) | High |
+| Single-worker bottlenecks in CPU/IO intensive tasks | Task worker pools (`workers:`) with per-worker bounded channels and round-robin available-channel dispatch (`1:N`, `N:M`, `N:1`) | High |
 | Source tracking & metadata loss between stages | Transparent message encapsulation (`Rettle::Message`) exposing `.from` and metadata via delegation | High |
 | Large data processing under memory constraints | Streaming data processing with backpressure via pipes and bounded queues | High |
 | Manual concurrency configuration | Thread-based task execution engine | High |
@@ -87,9 +84,9 @@ Rettle addresses these challenges by providing:
 
 ### Scenario 3: Task Worker Pools with 1:N Distribution, N:M Processing, and N:1 Aggregation
 1. The developer defines a single download extractor (`workers: 1` by default), streaming extracted file/directory paths downstream via `task.send(dir_path)`.
-2. `read_data` declares `workers: 10`, automatically spawning 10 concurrent worker threads that pull incoming paths from the shared channel (competing consumers / work-stealing) without the sender knowing the downstream worker count.
-3. Each `read_data` worker reads CSV records and streams rows to `parse_data` (`workers: 10`), seamlessly load-balancing records across 10 parse workers (N:M).
-4. `parse_data` streams processed rows to `load_db` (`workers: 1`), where all rows from the 10 parse workers are automatically aggregated into a single loading channel (N:1) for bulk database persistence.
+2. `read_data` declares `workers: 10`, automatically spawning 10 concurrent worker threads, each with a bounded input channel (`queue_size` units). Network dispatches incoming paths in round-robin order to available channels, skipping full ones, without the sender knowing the downstream worker count.
+3. Each `read_data` worker reads CSV records and streams rows to `parse_data` (`workers: 10`), distributing units (items or batches) across the 10 parse workers via round-robin available-channel selection (`N:M`).
+4. `parse_data` streams processed rows to `load_db` (`workers: 1`), where all rows from the 10 parse workers are aggregated into the single loader worker's input channel (`N:1`) for bulk database persistence.
 5. All worker termination and EOF synchronization are managed transparently by the engine.
 
 ---
@@ -101,7 +98,7 @@ Rettle addresses these challenges by providing:
 | **Pipeline Definition DSL** | `Rettle.new` | Creates an instance for defining tasks and topology. |
 | **Framework Engine** | `Rettle` | The core engine that orchestrates DAG topology resolution, task registration, channel wiring, and execution. |
 | **Task** | `Rettle::Task` | Fundamental execution unit representing an ETL phase, receiving a `task` block parameter for data flow and configuration. |
-| **Task Worker Pool** | `workers:` option | Horizontal scaling per task; spawns N worker instances sharing an input channel with automatic load balancing (`1:N`, `N:M`) and aggregation (`N:1`). |
+| **Task Worker Pool** | `workers:` option | Horizontal scaling per task; spawns N worker instances, each with a bounded input channel fed via round-robin available-channel dispatch (`1:N`, `N:M`, `N:1`). |
 | **Extractor Task** | `Rettle::TaskExtract` / `:extract` | Task responsible for fetching and extracting data from external sources. |
 | **Transformer Task** | `Rettle::TaskTransform` / `:transform` | Task responsible for receiving upstream data, applying business rules, and passing results downstream. |
 | **Loader Task** | `Rettle::TaskLoad` / `:load` | Task responsible for writing transformed records into the target storage or database. |

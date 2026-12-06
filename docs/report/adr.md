@@ -3,7 +3,6 @@
 [日本語 (Japanese)](adr.ja.md)
 
 * **Status**: Accepted
-* **Date**: 2026-11-21 (Updated: 2026-11-30)
 * **Deciders**: Rettle Engineering
 * **Related Documents**: [Product Requirements Document (PRD)](prd.md), [Framework ADRs (`docs/adr.md`)](../adr.md), [Task ADRs (`docs/task/adr.md`)](../task/adr.md), [Network ADRs (`docs/network/adr.md`)](../network/adr.md), [Message ADRs (`docs/message/adr.md`)](../message/adr.md), [Logger ADRs (`docs/logger/adr.md`)](../logger/adr.md)
 
@@ -13,14 +12,14 @@
 
 Rettle is a concurrent, multi-threaded ETL framework in Ruby designed for robust batch data processing. With the evolution toward declarative pipeline definitions (`Rettle.new`), ahead-of-time DAG topology resolution, horizontal concurrency scaling via task worker pools (`workers: N`), and transparent message wrapping (`Rettle::Message`), operational visibility, execution provenance, and structured auditability are critical requirements.
 
-In production environments (such as Rails applications powered by ActiveJob / Solid Queue), engineering teams need structured execution evidence, operational metrics, and audit trails. Historically, execution visibility was limited to:
+In production environments (such as Rails applications powered by ActiveJob / Solid Queue), engineering teams need structured execution evidence, operational metrics, and audit trails. Without a dedicated reporting layer, execution visibility is limited to:
 1. High-frequency textual logging via `Rettle.logger` (governed by the Logger subsystem).
 2. Ad-hoc in-memory task inspections.
 
-Standard loggers are optimized for streaming textual diagnostics, not structured execution queries, job-level provenance, or persistence into relational databases. Operating without a dedicated reporting layer introduced several architectural risks:
+Standard loggers are optimized for streaming textual diagnostics, not structured execution queries, job-level provenance, or persistence into relational databases. Operating without a dedicated reporting layer introduces several architectural risks:
 * **No Unified Execution Audit**: Lack of standardized records showing when pipelines, constituent tasks, and concurrent worker pools started, completed, or failed, along with their duration and error backtraces.
 * **Missing Data Provenance & Lineage**: Inability to systematically trace data extraction origins (e.g., source URLs, ETags, download byte sizes, checksums) or multi-hop routing paths across DAG stages.
-* **Worker Pool Metrics Contention & Aggregation Complexity**: Horizontally scaled tasks (`workers: N`) run multiple competing consumer threads for the same logical stage. Without a unified aggregation architecture, accumulating per-worker statistics and determining overall task completion becomes error-prone.
+* **Worker Pool Metrics Contention & Aggregation Complexity**: Horizontally scaled tasks (`workers: N`) run multiple concurrent worker threads for the same logical stage. Without a unified aggregation architecture, accumulating per-worker statistics and determining overall task completion becomes error-prone.
 * **Database Contention & Connection Pool Exhaustion**: Directly persisting audit records from multiple concurrent task worker threads into a relational database creates tight coupling to `ActiveRecord`, exhausts database connection pools, and introduces I/O latency that stalls data streaming pipelines.
 
 Rettle requires an architecturally sound, pluggable reporting framework that decouples task execution from database persistence, cleanly aggregates worker pool metrics, tracks message lineage, and maintains zero mandatory external gem dependencies in Rettle core.
@@ -258,7 +257,7 @@ Reporter failures are logged but never interrupt or abort pipeline execution.
 * **High ETL Throughput**: Dedicated async writer thread ensures database operations add zero latency to concurrent data processing and worker pool threads.
 * **Connection Conservation**: Uses at most one database connection regardless of how many concurrent tasks or workers execute in the pipeline.
 * **Zero External Dependencies in Core**: Relies strictly on standard Ruby threads and queues. ActiveRecord integration is strictly optional.
-* **Worker Pool Metrics Consolidation**: Seamlessly aggregates metrics across competing consumer workers (`workers: N`) while preserving detailed worker breakdowns.
+* **Worker Pool Metrics Consolidation**: Seamlessly aggregates metrics across pool workers (`workers: N`) while preserving detailed worker breakdowns.
 * **End-to-End Lineage & Provenance**: First-class tracking of execution history, durations, download origins, and `Rettle::Message` transit latencies.
 * **Testability**: Easily switched to synchronous mode (`report_async = false`) for automated tests.
 

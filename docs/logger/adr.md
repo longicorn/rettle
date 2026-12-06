@@ -3,7 +3,6 @@
 [日本語 (Japanese)](adr.ja.md)
 
 * **Status**: Accepted
-* **Date**: 2026-11-21 (Updated: 2026-11-30)
 * **Deciders**: Rettle Engineering
 * **Related Documents**: [Product Requirements Document (PRD)](prd.md), [Framework ADRs (`docs/adr.md`)](../adr.md), [Task ADRs (`docs/task/adr.md`)](../task/adr.md), [Network ADRs (`docs/network/adr.md`)](../network/adr.md), [Message ADRs (`docs/message/adr.md`)](../message/adr.md)
 
@@ -13,9 +12,9 @@
 
 Rettle is a lightweight, concurrent ETL framework in Ruby that coordinates streaming data pipelines across independent execution threads. With the introduction of declarative DSL definitions (`Rettle.new`), ahead-of-time DAG topology resolution, horizontal scaling via task worker pools (`workers: N`), and transparent message wrapping (`Rettle::Message`), operational visibility into pipeline execution is critical.
 
-Historically, execution diagnostics, task monitoring, and uncaught exceptions relied on ad-hoc standard output prints (`puts`, `p`). This presented several operational limitations:
+Ad-hoc standard output prints (`puts`, `p`) for execution diagnostics, task monitoring, and uncaught exceptions present several operational limitations:
 1. **Lack of Centralized Host Integration**: Modern Ruby and Rails batch applications (e.g., ActiveJob / Solid Queue runners) rely on unified logging infrastructure (`Rails.logger`, Syslog, Logstash, Datadog). Hardcoded stdout outputs cannot be captured, routed, or silenced by the host application.
-2. **Missing Multi-Worker Concurrency Context**: Tasks execute concurrently across threads, and tasks configured with worker pools (`workers: N`) run multiple competing consumer threads for the same logical stage. Unattributed log messages lacked task identifiers and worker pool indices, making it impossible to diagnose race conditions, trace item flows, or isolate specific worker failures.
+2. **Missing Multi-Worker Concurrency Context**: Tasks execute concurrently across threads, and tasks configured with worker pools (`workers: N`) run multiple concurrent worker threads for the same logical stage. Unattributed log messages lack task identifiers and worker pool indices, making it difficult to diagnose race conditions, trace item flows, or isolate specific worker failures.
 3. **No Log Level Control**: Diagnostic outputs could not be suppressed in production or elevated to debug mode without modifying framework source code.
 4. **Task Isolation Violation Risk**: Logging mechanisms must not encourage tasks to reference enclosing pipeline instances or outer execution state.
 
@@ -28,7 +27,7 @@ Rettle requires a formal, thread-safe, worker-aware, and framework-agnostic logg
 * **Zero External Dependencies**: Must operate using only the Ruby standard library (`logger`) without adding gem dependencies (e.g., ActiveSupport).
 * **Framework Agnosticism & Interoperability**: Must work out of the box in standalone Ruby scripts while integrating seamlessly with host application loggers such as `Rails.logger`.
 * **Ergonomic Task Authoring & Task Isolation**: Task definitions can use `task.logger` without capturing the outer pipeline; authors remain responsible for any external state they use.
-* **Worker-Aware Contextual Observability**: Log lines emitted from tasks must automatically capture task metadata (`type` and `name`) and worker index (`worker_index`) to simplify log analysis across concurrent threads and competing consumer pools.
+* **Worker-Aware Contextual Observability**: Log lines emitted from tasks must automatically capture task metadata (`type` and `name`) and worker index (`worker_index`) to simplify log analysis across concurrent threads and worker pools.
 * **Message Metadata Observability**: Must cleanly support inspecting `Rettle::Message` attributes (`data.from`, `data.hops`) alongside raw payloads.
 * **Thread Safety & Performance**: Logging operations must not corrupt log output, leak memory, or degrade pipeline throughput under concurrent multi-worker load.
 
@@ -183,12 +182,12 @@ Task blocks can log through `task` without referencing outer pipeline instances:
 ### 4.5 Concurrency and Thread Safety
 
 * **I/O Synchronization**: Ruby's standard `Logger` synchronizes log writes internally using mutex locks. Delegating directly to the underlying logger preserves thread safety.
-* **Stateless Delegation**: `TaskLoggerProxy` maintains immutable references to the target logger and precomputed frozen prefix string. Multiple concurrent workers pulling from the same channel execute independently without shared mutable proxy state.
+* **Stateless Delegation**: `TaskLoggerProxy` maintains immutable references to the target logger and precomputed frozen prefix string. Multiple concurrent workers execute independently without shared mutable proxy state.
 * **Zero Thread-Local Pollution**: Worker context is tied explicitly to the `Task` / worker execution instance passed into the task block, avoiding fiber/thread-local leaks in persistent worker environments (e.g. Solid Queue).
 
-### 4.6 Replacement of Framework Diagnostics
+### 4.6 Structured Framework Diagnostics
 
-All existing instances of `puts` and `p` across Rettle core are replaced with structured logger invocations:
+Rettle core uses structured logger invocations rather than `puts` or `p`:
 * **`DEBUG`**: Ahead-of-time DAG topology validation, channel buffer allocation, task worker thread spawning (`Spawning worker #0 for transform:enrich`), and individual channel EOF tracking.
 * **`INFO`**: Pipeline execution start, worker pool dispatch confirmation, coordinated pipeline EOF termination, and pipeline completion summary.
 * **`WARN`**: Watchdog activation and termination notices sent to sibling task worker threads.

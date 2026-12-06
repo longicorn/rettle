@@ -10,7 +10,7 @@ The Message subsystem (`Rettle::Message`) provides a transparent, metadata-rich 
 `Rettle::Message` solves this dual requirement by inheriting from Ruby's standard `SimpleDelegator`. It wraps domain payloads transparently, forwarding arbitrary method calls directly to the underlying object while exposing structured provenance and metadata accessors (`.from`, `.origin`, `.raw`, `.hops`, `.timestamp`, `.metadata`).
 
 ### 1.2 Purpose & Architectural Vision
-Prior to this formalization, message handling and wrapping concepts were distributed across the **Task Subsystem** (`docs/task/`) and the **Network Subsystem** (`docs/network/`). This document consolidates, centralizes, and deepens those requirements into a single, cohesive specification.
+This document consolidates and centralizes the message handling and wrapping specifications across the **Task Subsystem** (`docs/task/`) and the **Network Subsystem** (`docs/network/`) into a single, cohesive specification.
 
 The architectural principles guiding `Rettle::Message` are:
 * **Zero Boilerplate Delegation**: Developers write standard Ruby domain transformations without unwrapping envelopes (e.g., `data[:id]`, `data.price`, `data.each`).
@@ -229,7 +229,7 @@ For the `:pipe` transport, including the current thread-based pipeline:
 * **NFR-1 (Minimal Allocation Overhead)**:
   * Wrapper allocation must introduce negligible CPU and memory overhead compared to the streaming payload processing itself.
 * **NFR-2 (Thread & Concurrency Safety)**:
-  * Message instances passed through shared channel buffers (such as in `workers: N` worker pools) must be safe for concurrent consumption across multiple worker threads.
+  * Message instances passed through per-worker bounded channels (such as in `workers: N` worker pools) must be safe for concurrent delivery and consumption across multiple worker threads.
 * **NFR-3 (Process Boundary Safety)**:
   * Deserialization over `:pipe` must recreate independent object graphs in receiving child processes, preventing cross-process reference leaks.
 
@@ -332,7 +332,7 @@ end
 
 ## 7. Consolidation & Cross-Subsystem References
 
-This document unifies and standardizes the requirements previously outlined in:
+This document unifies and aligns with the requirements outlined in:
 * **Core PRD**: [docs/prd.md](../prd.md) (Section 5, `Rettle::Message` domain model).
 * **Task Subsystem PRD**: [docs/task/prd.md](../task/prd.md) (Section 4.2, FR-4 regarding transparent message reception in `Task#each_recv`).
 * **Task Subsystem ADR**: [docs/task/adr.md](../task/adr.md) (Section 3.6, share-nothing parameter passing and isolated emission).

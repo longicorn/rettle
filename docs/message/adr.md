@@ -3,13 +3,12 @@
 [日本語 (Japanese)](adr.ja.md)
 
 * **Status**: Accepted
-* **Date**: 2026-11-30
 * **Deciders**: Rettle Core Contributors
 * **Consulted**: `docs/message/prd.md`, `docs/adr.md`, `docs/task/adr.md`, `docs/network/adr.md`, `lib/rettle/network.rb`, `lib/rettle/task.rb`
 
 This document records the architectural and design decisions established for the `Rettle::Message` envelope and data encapsulation subsystem within the Rettle ETL framework.
 
-Prior to this document, message handling specifications were dispersed between the Task subsystem (`docs/task/`) and Network subsystem (`docs/network/`). This document consolidates, centralizes, and solidifies those architectural decisions into a dedicated specification.
+This document consolidates and centralizes the architectural decisions for message handling across the Task (`docs/task/`) and Network (`docs/network/`) subsystems into a dedicated specification.
 
 ---
 
@@ -209,7 +208,7 @@ When messages cross process boundaries over `:pipe`:
 Standardize on Ruby's built-in `Marshal` serialization:
 * `Rettle::Message` inherits from `SimpleDelegator`, which is natively supported by Ruby's `Marshal.dump` and `Marshal.load`.
 * `Marshal` preserves all instance variables on the delegator instance as well as the wrapped payload object graph.
-* When transmitted over `Rettle::Network` with `type: :pipe`, messages are framed using length-prefixed hex-encoded `Marshal` serialization (as defined in `ADR-NET-003`).
+* When transmitted over `Rettle::Network` with `type: :pipe`, messages are framed using binary length-prefixed `Marshal` framing (see `docs/network/spec.md`).
 * Deserialized messages in downstream child processes are fully functional `Rettle::Message` instances with active delegation and metadata intact.
 
 ### Consequences
@@ -224,7 +223,7 @@ Standardize on Ruby's built-in `Marshal` serialization:
 
 ## Consolidated Subsystem References
 
-This document formalizes the message architecture previously referenced across:
+This document aligns with the message architecture referenced across:
 * `docs/prd.md`: Core DSL and Message Encapsulation requirements.
 * `docs/message/prd.md`: Message Subsystem Detailed Requirements.
 * `docs/task/adr.md` (Decision 8): Task-level transparent message wrapping.

@@ -3,13 +3,12 @@
 [English](adr.md)
 
 * **ステータス**: 承認済み (Accepted)
-* **日付**: 2026-11-30
 * **決定者**: Rettle コアコントリビューター
 * **参照**: `docs/message/prd.ja.md`, `docs/adr.ja.md`, `docs/task/adr.ja.md`, `docs/network/adr.ja.md`, `lib/rettle/network.rb`, `lib/rettle/task.rb`
 
 本文書は、Rettle ETL フレームワークにおける `Rettle::Message` エンベロープおよびデータカプセル化サブシステムのアーキテクチャおよび設計上の決定事項を記録するものです。
 
-これまで、メッセージ処理に関する仕様は Task サブシステム (`docs/task/`) および Network サブシステム (`docs/network/`) に分散して記載されていました。本文書は、それらの設計決定事項を一元化・集約し、独立した仕様として体系的に定めたものです。
+本文書は、Task サブシステム（`docs/task/`）および Network サブシステム（`docs/network/`）に跨がるメッセージ処理の設計決定事項を一元化・集約し、独立した仕様として体系的に定めたものです。
 
 ---
 
@@ -209,7 +208,7 @@ sequenceDiagram
 Ruby 標準の `Marshal` シリアライゼーションを採用・標準化します：
 * `Rettle::Message` が継承する `SimpleDelegator` は、Ruby 標準の `Marshal.dump` および `Marshal.load` で完全にサポートされています。
 * `Marshal` は、デリゲータインスタンス上のすべてのインスタンス変数と、ラップされたペイロードのオブジェクトグラフを忠実に保持します。
-* `type: :pipe` を指定した `Rettle::Network` 経由で送信される際、メッセージは `ADR-NET-003` で定義された長さプレフィックス付き 16 進エンコード `Marshal` プロトコルによってフレーム化されます。
+* `type: :pipe` を指定した `Rettle::Network` 経由で送信される際、メッセージはバイナリ長さプレフィックス付き `Marshal` フレーミングによってフレーム化されます（`docs/network/spec.ja.md` 参照）。
 * 受信側の子プロセスで復元されたメッセージは、委譲機能およびメタデータが完全に動作する `Rettle::Message` インスタンスとなります。
 
 ### 結果・影響
@@ -224,7 +223,7 @@ Ruby 標準の `Marshal` シリアライゼーションを採用・標準化し�
 
 ## 集約されたサブシステム参照
 
-本文書は、これまで以下のドキュメントに分散して参照されていたメッセージアーキテクチャを集約・正式化したものです：
+本文書は、以下のドキュメントで参照されているメッセージアーキテクチャと連携・整合しています：
 * `docs/prd.ja.md`: コア DSL およびメッセージカプセル化の要件
 * `docs/message/prd.ja.md`: メッセージサブシステム詳細要件定義書
 * `docs/task/adr.ja.md` (決定 8): タスクレベルでの透過的メッセージラッピング

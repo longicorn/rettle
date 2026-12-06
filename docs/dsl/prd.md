@@ -12,11 +12,11 @@ Create a pipeline with `etl = Rettle.new`, then register tasks with `etl.task`. 
 The DSL (Domain Specific Language) subsystem provides the primary declarative, developer-facing interface for defining and wiring ETL pipelines in Rettle. Built around `Rettle.new` and `etl.task`, it allows developers to declare tasks, configure horizontal worker scaling, and establish pipeline data flow topologies intuitively and reliably without writing procedural glue code.
 
 ### 1.2 Purpose & Context
-In earlier iterations of Rettle, pipeline definitions relied on procedural methods that coupled task execution logic with pipeline orchestration. This coupling introduced several architectural limitations:
-* **Outer Context Captures**: Task blocks frequently captured external pipeline variables or invoked mutable outer methods, breaking context isolation and hindering thread/process distribution.
-* **Manual & Fragile Wiring**: Connections between tasks were declared procedurally after task definitions, making complex topologies (fan-in, fan-out) verbose and prone to wiring errors.
-* **Lack of Ahead-of-Time Static Validation**: Pipeline topology errors (such as cyclic dependencies or dangling task references) were discovered only at runtime during execution or channel communication.
-* **Verbosity for Common Patterns**: Simple linear pipelines (`Extract -> Transform -> Load`) required explicit connection calls for every stage.
+Procedural pipeline definitions that couple task execution logic with pipeline orchestration introduce several architectural limitations:
+* **Outer Context Captures**: Capturing external pipeline variables or invoking mutable outer methods breaks context isolation and hinders thread/process distribution.
+* **Manual & Fragile Wiring**: Declaring connections procedurally after task definitions makes complex topologies (fan-in, fan-out) verbose and prone to wiring errors.
+* **Lack of Ahead-of-Time Static Validation**: Discovering topology errors (such as cyclic dependencies or dangling task references) only at runtime leads to late failures during execution or channel communication.
+* **Verbosity for Common Patterns**: Requiring explicit connection calls for every stage adds unnecessary boilerplate to simple linear pipelines (`Extract -> Transform -> Load`).
 
 The DSL subsystem resolves these problems by providing:
 1. **Declarative Task Registration (`etl.task`)**: A unified, clean interface to register tasks with their role, name, concurrency, and parameters.
@@ -317,7 +317,7 @@ etl.task :extract, 'list_files', to: 'parse_files' do |task|
   Dir.glob('/data/large_inputs/*.csv') { |path| task.send(path) }
 end
 
-# 8 competing workers parsing CSV files in parallel (N:M)
+# 8 concurrent workers parsing CSV files in parallel (N:M)
 etl.task :transform, 'parse_files', workers: 8, to: 'heavy_computation' do |task|
   task.each_recv do |path|
     CSV.foreach(path, headers: true) { |row| task.send(row) }

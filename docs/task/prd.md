@@ -1,8 +1,5 @@
 # Product Requirements Document (PRD) - Rettle Task Subsystem
 
-> **Worker dispatch update (2026-12-03):** The former shared-channel competing-consumer design described below is superseded. Network maintains a bounded input channel per worker and selects an available channel in round-robin order, skipping full channels; senders wait when all are full. This applies to queue and pipe. Capacity is `queue_size` channel units per worker; with batching, one unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion. Workers drain accepted units before normal EOF; cancellation discards pending work. Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection and broadcast semantics are unchanged.
-
-
 [日本語 (Japanese)](prd.ja.md)
 
 ## 1. Overview & Objectives
@@ -24,7 +21,7 @@ A `Task` encapsulates:
 * **Role-Specific Processing**: Executing user-provided logic defined for a specific phase (`extract`, `transform`, or `load`).
 * **Task Interface**: The block receives `task` for pipeline data flow and configuration; Ruby closures may access external state.
 * **Streaming Communication**: Pulling incoming items via `each_recv` (receiving transparent `Rettle::Message` objects) and sending items to destination tasks via `send` (supporting specific routing or broadcasting).
-* **Worker Scalability**: Supporting horizontal scaling within a single logical task definition via `workers: N` using competing consumers on shared communication channels.
+* **Worker Scalability**: Supporting horizontal scaling within a single logical task definition via `workers: N` using per-worker bounded input channels and round-robin available-channel dispatch.
 * **Domain Helpers**: Reusable routines tailored to ETL operations (e.g., streaming download, decompression, character encoding conversion, buffered export).
 * **Execution Boundary**: An independent execution context whose execution mechanics (currently `Thread`) can be varied without changing user-facing pipeline definitions.
 * **Explicit Data Flow**: Parameters, messages and emitted task results provide explicit interfaces. Authors must avoid unsafe sharing of external mutable state or provide synchronization; Rettle does not enforce isolation.
@@ -50,24 +47,23 @@ Tasks are defined using the declarative DSL method `etl.task(type, name, to: ...
 Task-to-task communication is mediated by the `Rettle::Network` abstraction, providing built-in backpressure:
 * **Channel Backing**:
   * **`:queue` (Default)**: Uses Ruby's `SizedQueue` with a bounded buffer (`QUEUE_SIZE = 256` by default, configurable). Pushing to a full queue blocks the sender, naturally preventing unbounded memory growth.
-  * **`:pipe`**: Uses Unix `IO.pipe` transmitting serialized objects (length-prefixed hex-encoded `Marshal` payload).
+  * **`:pipe`**: Uses Unix `IO.pipe` transmitting serialized objects (binary length-prefixed `Marshal` payload).
 * **Ahead-of-Time DAG Wiring & Topology**:
   * Connections are declared via the `to:` option on `etl.task`.
   * **Auto-Connect**: When `to:` is omitted, tasks are automatically wired sequentially in the exact order of their definition (`task_1 -> task_2 -> ... -> task_n`), regardless of task types.
   * **Fan-In (Multiplexing)**: Multiple upstream tasks specify the same downstream task in their `to:` target. Upstream tasks write into the shared inbound channel of the target task.
   * **Fan-Out (Targeted Routing & Broadcasting)**: A task specifies an array of targets `to: ['target_a', 'target_b']`. Inside the task block, items can be routed conditionally via `task.send(data, to: 'target_a')` or broadcast to all downstream targets via `task.send(data)`.
-  * Outer `etl.connect` wiring blocks are eliminated; DAG resolution and channel setup occur ahead of time before task execution begins.
+  * DAG resolution and channel setup occur ahead of time before task execution begins without outer wiring blocks.
 * **Transparent Message Wrapping (`Rettle::Message`)**:
   * Sender tasks pass raw application payloads to `task.send(data)`.
   * The network communication layer automatically wraps items into a `Rettle::Message` object (via delegator such as `SimpleDelegator`).
   * Downstream receivers consuming items in `task.each_recv do |data|` can access payload methods transparently (e.g., `data[:key]`, `data.id`), while also accessing pipeline metadata such as `data.from` (the name of the sending task) and `data.raw`.
   * *(Detailed architectural specifications and requirements are consolidated in [Message Subsystem PRD](../message/prd.md) and [Message Subsystem ADR](../message/adr.md))*
-* **Task Worker Pools & Competing Consumers**:
-  * Tasks support `workers: N` (or `workers: :cpu`) to instantiate multiple concurrent worker threads running the same task block.
-  * Upstream senders push items to downstream task channels without knowing downstream worker counts.
-  * Downstream workers concurrently pull items from the shared channel using competing consumers (work-stealing), automatically balancing the workload.
-  * Supports arbitrary worker topologies: `1:N` distribution, `N:M` processing, and `N:1` aggregation.
-  * End-of-stream (EOF / `nil`) propagation is synchronized across worker pools: a downstream channel receives an EOF signal only when all upstream workers connected to that channel have completed successfully. If any upstream worker fails or aborts, EOF is withheld and downstream tasks are prevented from treating partial streams as complete.
+* **Task Worker Pools & Per-Worker Round-Robin Dispatch**:
+  * Tasks support `workers: N` (or `workers: :cpu`) to instantiate multiple concurrent worker threads running the same task block, each with a bounded input channel (`queue` or `pipe`, capacity `queue_size` channel units per worker).
+  * Upstream senders push items without knowing downstream worker counts; Network dispatches units (items or batches) in round-robin order to available worker channels, skipping full ones, and senders wait when all are full.
+  * Supports arbitrary worker topologies: `1:N` distribution, `N:M` processing, and `N:1` aggregation. Selection does not guarantee equal item counts, worker affinity, or processing completion order.
+  * End-of-stream (EOF / `nil`) propagation is synchronized across worker pools: workers drain accepted units before normal EOF only when all upstream workers complete successfully. Upon failure or cancellation, pending work is discarded and downstream tasks are prevented from treating partial streams as complete.
 
 ### 2.3 Execution, Supervision & Error Propagation
 * **Concurrency Mechanism**: Each task worker runs in an independent Ruby `Thread` (or execution context) managed by the task supervisor.
@@ -172,7 +168,7 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
 * **FR-18 (Explicit Communication)**: Provide streaming channels for task data exchange; authors manage shared state safely.
 
 ### 4.6 Concurrency Scaling & Declarative Topology
-* **FR-19 (Task Worker Pools)**: Must support `workers: N` (or `workers: :cpu`) on task definitions, spawning N concurrent worker threads that consume from the task's shared inbound channel (competing consumers). Must coordinate EOF signals across worker topologies (`1:N`, `N:M`, `N:1`), ensuring downstream channels close with EOF only after all contributing workers complete successfully. If any contributing worker fails, EOF must not be delivered.
+* **FR-19 (Task Worker Pools)**: Must support `workers: N` (or `workers: :cpu`) on task definitions, spawning N concurrent worker threads, each with a bounded input channel fed via round-robin available-channel dispatch. Must coordinate EOF signals across worker topologies (`1:N`, `N:M`, `N:1`), ensuring workers drain accepted units before normal EOF only after all contributing workers complete successfully. Upon failure or cancellation, pending work must be discarded and EOF must not be delivered.
 * **FR-20 (Declarative Topology & Auto-Connect)**:
   * Must support declaring downstream connections via `to:` (single target or array of targets).
   * When `to:` is omitted, must automatically connect tasks in the exact sequential order they are defined (`task_1 -> task_2 -> ... -> task_n`), regardless of task types.
@@ -185,7 +181,7 @@ Framework runtime errors include `Rettle::Error`, `Rettle::UndefinedError`, and 
 * **Backpressure**: Memory consumption must remain bounded during high-volume streaming by leveraging bounded communication channels (`SizedQueue` or OS pipes).
 * **Streaming I/O**: Large file downloads and exports must operate in streaming mode to keep task memory footprint minimal and independent of payload size.
 * **Low Latency Hand-off**: Data passing between tasks must minimize serialization overhead when running in shared-memory environments.
-* **Work-Stealing Efficiency**: Competing consumer worker pools must achieve high throughput without lock contention or idle workers when data is available.
+* **Round-Robin Dispatch Efficiency**: Per-worker bounded channels and round-robin available-channel dispatch must maintain high throughput across worker pools without central lock contention.
 
 ### 5.2 Reliability & Fault Tolerance
 * **Process-Global State Hygiene (Thread-Safety)**: Task helpers must never call `Dir.chdir` or mutate global process state. All path operations must be explicit and safe for concurrent execution in multi-threaded environments (e.g., Solid Queue workers).
