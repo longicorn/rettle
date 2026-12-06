@@ -8,7 +8,7 @@
 The Report subsystem provides a structured, pluggable reporting and auditability framework for Rettle pipelines. Based on the Reporter pattern, it captures lifecycle events, operational milestones, execution provenance, task worker pool metrics, and message lineage tracking. It persists these records to an external database (e.g., via ActiveRecord in Rails environments) or falls back to structured log output via `Rettle::Logger`.
 
 ### 1.2 Purpose & Context
-In automated batch processing infrastructures (such as ActiveJob and Solid Queue workflows within Rails applications), tracking the exact provenance and execution history of data pipelines is critical. Prior to this subsystem, developers had no standardized mechanism to observe:
+In automated batch processing infrastructures (such as ActiveJob and Solid Queue workflows within Rails applications), tracking the exact provenance and execution history of data pipelines is critical. Without a dedicated reporting subsystem, developers have no standardized mechanism to observe:
 * When a pipeline, its constituent tasks, and individual concurrent workers started and finished.
 * Where data was fetched from and with what metadata (e.g., source URL, ETag, file size, hash).
 * Aggregated execution metrics and throughput across horizontally scaled task worker pools (`workers: N`).

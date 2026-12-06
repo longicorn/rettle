@@ -1,12 +1,8 @@
 # Architecture Decision Record (ADR) - Rettle Task Subsystem
 
-> **Worker dispatch update (2026-12-03):** The former shared-channel competing-consumer design described below is superseded. Network maintains a bounded input channel per worker and selects an available channel in round-robin order, skipping full channels; senders wait when all are full. This applies to queue and pipe. Capacity is `queue_size` channel units per worker; with batching, one unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion. Workers drain accepted units before normal EOF; cancellation discards pending work. Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection and broadcast semantics are unchanged.
-
-
 [日本語 (Japanese)](adr.ja.md)
 
 * **Status**: Accepted
-* **Date**: 2026-11-21 (Updated: 2026-11-30)
 * **Deciders**: Rettle Core Contributors
 * **Consulted**: `docs/task/prd.md`, `docs/adr.md`, `lib/rettle/task*.rb`, `lib/rettle/network.rb`
 
@@ -40,7 +36,7 @@ In defining and refining the `Rettle::Task` subsystem, we must address key archi
 | **Parameters & Result Collection** | Explicit Parameter Injection & Per-Task Emission | Provides explicit data flow; authors remain responsible for shared state and backend-specific behavior. |
 | **Task Isolation & Topology** | Task Parameter (`task`) & Declarative `to:` Option | Enables explicit data flow and topology; authors avoid outer dependencies. |
 | **Message Encapsulation** | Transparent `Rettle::Message` via Delegator Pattern | Provides seamless access to payload methods while transparently exposing metadata (`.from`, `.raw`) without breaking consumer contracts. |
-| **Task Worker Pools & Concurrency** | Competing Consumers (`workers: N`) on Shared Channels | Enables trivial horizontal scaling for bottleneck tasks; automatically balances workloads across workers (work-stealing) with coordinated EOF termination upon successful completion. |
+| **Task Worker Pools & Concurrency** | Per-Worker Bounded Channels & Round-Robin Dispatch (`workers: N`) | Enables trivial horizontal scaling for bottleneck tasks; dispatches units across per-worker bounded channels with backpressure and coordinated EOF teardown. |
 
 ---
 
@@ -49,7 +45,7 @@ In defining and refining the `Rettle::Task` subsystem, we must address key archi
 ### 3.1 Decision 1: Task as an Abstract Processing Unit Decoupled from Concurrency Backend
 
 #### Context
-A `Task` represents a logical stage in an ETL pipeline (`:extract`, `:transform`, or `:load`). Initially, Rettle executed tasks concurrently within standard Ruby threads. However, different ETL workloads exhibit different performance characteristics:
+A `Task` represents a logical stage in an ETL pipeline (`:extract`, `:transform`, or `:load`). Rettle executes tasks concurrently within standard Ruby threads. However, different ETL workloads exhibit different performance characteristics:
 * I/O-bound pipelines benefit from lightweight threads.
 * CPU-heavy transformations (e.g., intensive parsing, compression, cryptography) are constrained by Ruby's Global VM Lock (GVL) when running on threads, and benefit from multi-process (`fork`) or actor-based (`Ractor`) execution.
 
@@ -78,7 +74,7 @@ Pipelines stream data continuously from extract tasks through multiple transform
 All inter-task communication is abstracted through the `Rettle::Network` channel layer:
 1. **Bounded Buffer**: By default, in-memory channels utilize Ruby's `SizedQueue` with a fixed buffer size (`QUEUE_SIZE = 256`, configurable).
 2. **Automatic Backpressure**: When a downstream queue reaches capacity, the destination task's `Task#send` call blocks automatically until space becomes available.
-3. **IPC Channel Support**: For scenarios spanning process boundaries or file-descriptor-based communication, `Network` provides an alternative `:pipe` mode using Unix `IO.pipe` with hex-encoded `Marshal` serialization.
+3. **IPC Channel Support**: For scenarios spanning process boundaries or file-descriptor-based communication, `Network` provides an alternative `:pipe` mode using Unix `IO.pipe` with binary length-prefixed `Marshal` serialization.
 4. **Lifecycle Signaling**: Upstream tasks signal stream completion by closing downstream network channels upon successfully completing their execution block, which delivers an explicit end-of-stream signal (`nil`) to downstream `Task#each_recv` iterators. When an upstream task exits with an exception, EOF is withheld and downstream channels are cancelled/aborted to prevent downstream consumers from treating truncated input as successful completion.
 
 #### Consequences
@@ -119,7 +115,7 @@ Rettle implements a fail-fast supervision model with channel cancellation and fu
 
 #### Context
 In concurrent Ruby environments—especially multi-threaded background job workers like Solid Queue or parallel test runners—the current working directory (`Dir.pwd`) is a process-global resource shared by all threads.
-Previously, `TaskExtract#download` and `TaskExtract#git_clone` used `Dir.chdir(dir)`. When multiple jobs execute concurrently in different threads of the same process, altering `Dir.chdir` causes catastrophic race conditions, corrupting relative path resolution across independent jobs. Furthermore, including helper modules at the class level (`Task.include`) pollutes the `Task` class across instances.
+Calling `Dir.chdir(dir)` inside helpers such as `TaskExtract#download` or `TaskExtract#git_clone` when multiple jobs execute concurrently in different threads of the same process causes catastrophic race conditions, corrupting relative path resolution across independent jobs. Furthermore, including helper modules at the class level (`Task.include`) pollutes the `Task` class across instances.
 
 #### Decision
 1. **Elimination of `Dir.chdir`**: Completely remove all invocations of `Dir.chdir` across `TaskExtract#download`, `after_download`, and `git_clone`.
@@ -142,7 +138,7 @@ Previously, `TaskExtract#download` and `TaskExtract#git_clone` used `Dir.chdir(d
 ### 3.5 Decision 5: Robust Streaming Downloader and Cache Strategy
 
 #### Context
-The default downloader initially relied on `Net::HTTP.get(uri)`, which reads the entire response into an in-memory string. For large ETL datasets (hundreds of megabytes to gigabytes), this leads to high memory spikes and out-of-memory (OOM) process kills. Additionally, network instability, HTTP redirects (e.g., S3 pre-signed URLs returning 301/302), and redundant re-downloading of unchanged datasets posed reliability and performance issues.
+Reading an entire HTTP response into an in-memory string (e.g., via `Net::HTTP.get(uri)`) leads to high memory spikes and out-of-memory (OOM) process kills for large ETL datasets (hundreds of megabytes to gigabytes). Additionally, network instability, HTTP redirects (e.g., S3 pre-signed URLs returning 301/302), and redundant re-downloading of unchanged datasets pose reliability and performance issues.
 
 #### Decision
 1. **Disk Streaming**: Implement `default_downloader` using `Net::HTTP` chunked streaming (`request_get` + `read_body`) writing directly to temporary and target files, maintaining a near-zero memory footprint regardless of file size.
@@ -173,7 +169,7 @@ Task parameters are copied and frozen. `etl.task` returns a result handle. Worke
 ### 3.7 Decision 7: Task Execution Boundary & Declarative Topology
 
 #### Context
-In earlier designs, pipeline wiring was often coupled with task execution logic, or required imperative connection definitions (e.g., inline `etl.connect` calls) that referenced outer pipeline instances. This created tight coupling between the execution code and pipeline topology, impaired task reusability, and introduced fragile variable capture inside task blocks.
+Coupling pipeline wiring with task execution logic or relying on imperative connection calls (such as inline `etl.connect`) that reference outer pipeline instances creates tight coupling between execution code and pipeline topology, impairs task reusability, and introduces fragile variable capture inside task blocks.
 
 #### Decision
 1. **Task Execution Boundary**:
@@ -203,7 +199,7 @@ In earlier designs, pipeline wiring was often coupled with task execution logic,
 > Detailed architectural decisions for message encapsulation, multi-hop lineage, lifecycle propagation, and collision resolution are consolidated in [Message Subsystem ADR (`docs/message/adr.md`)](../message/adr.md).
 
 #### Context
-In complex DAG pipelines—particularly those involving multiplexed fan-in or multi-target fan-out—downstream tasks often need to determine the origin of incoming data items (e.g., which source task emitted the record). Previously, users had to manually wrap payloads into custom hashes or metadata containers, which created boilerplate and broke downstream method access expectations.
+In complex DAG pipelines—particularly those involving multiplexed fan-in or multi-target fan-out—downstream tasks often need to determine the origin of incoming data items (e.g., which source task emitted the record). Requiring users to manually wrap payloads into custom hashes or metadata containers creates boilerplate and breaks downstream method access expectations.
 
 #### Decision
 1. **Transparent Delegation**:
@@ -225,10 +221,10 @@ In complex DAG pipelines—particularly those involving multiplexed fan-in or mu
 
 ---
 
-### 3.9 Decision 9: Task Worker Pools & Automatic Load Balancing (Competing Consumers)
+### 3.9 Decision 9: Task Worker Pools & Per-Worker Round-Robin Dispatch
 
 #### Context
-In high-throughput ETL pipelines, individual tasks—such as CPU-intensive parsing, decompression, or third-party API enrichment—often become execution bottlenecks. Previously, scaling such stages required pipeline authors to manually declare duplicate tasks (e.g., `task_1`, `task_2`, ..., `task_n`) and manually partition items across them, creating excessive boilerplate, brittle wiring, and poor load balancing when item processing times fluctuated.
+In high-throughput ETL pipelines, individual tasks—such as CPU-intensive parsing, decompression, or third-party API enrichment—often become execution bottlenecks. Manually declaring duplicate tasks (e.g., `task_1`, `task_2`, ..., `task_n`) and manually partitioning items across them creates excessive boilerplate and brittle wiring.
 
 #### Decision
 1. **Task Worker Pools via `workers:`**:
@@ -240,25 +236,27 @@ In high-throughput ETL pipelines, individual tasks—such as CPU-intensive parsi
        end
      end
      ```
-   * The runtime spawns N concurrent worker execution contexts (threads or processes) running the identical task block.
-2. **Competing Consumers (Work-Stealing)**:
-   * All workers of a given task share the same inbound bounded channel. Workers concurrently pull incoming items on demand, naturally balancing workload across fast and slow items.
-   * **1:N Distribution**: A single upstream task sends items to a downstream task with N workers; workers compete for incoming items.
-   * **N:M Processing**: N upstream workers concurrently send to a downstream task with M workers.
-   * **N:1 Aggregation**: N upstream workers send items to a single downstream task (e.g., a database loader), which receives all records without lock contention or custom merging.
+   * The runtime spawns N concurrent worker threads running the identical task block.
+2. **Per-Worker Bounded Channels & Round-Robin Dispatch**:
+   * Network maintains a bounded input channel (`queue` or `pipe`) per worker, with capacity `queue_size` channel units per worker (with batching, one unit is a batch).
+   * Dispatch selects an available worker channel in round-robin order, skipping full channels; senders wait when all channels are full. With batching, dispatch selects a worker per batch, and a producer's partial batch is flushed on successful completion.
+   * **1:N Distribution**: A single upstream task dispatches units across N downstream worker channels.
+   * **N:M Processing**: N upstream workers dispatch units across M downstream worker channels.
+   * **N:1 Aggregation**: N upstream workers send items to a single downstream task (`workers: 1`), aggregating all records into that worker's input channel.
+   * Selection does not guarantee equal item counts, worker affinity, or processing completion order.
 3. **Transparent Senders & Coordinated EOF**:
-   * Senders remain completely agnostic to downstream worker counts, calling simply `task.send(data)`.
-   * For an upstream task with N workers, the engine transmits an EOF signal to downstream channels only after all N upstream workers have completed successfully. If any upstream worker fails, EOF is withheld and downstream channels are cancelled.
-   * When downstream workers consume the EOF marker and drain remaining buffer items, all M workers terminate cleanly.
+   * Senders remain completely agnostic to downstream worker counts, calling simply `task.send(data)`. Task target selection (`to:`) and broadcast semantics remain unchanged.
+   * For an upstream task with N workers, the engine transmits an EOF signal downstream only after all N upstream workers have completed successfully. If any upstream worker fails, EOF is withheld and downstream channels are cancelled.
+   * Workers drain accepted units before normal EOF; cancellation discards pending work.
 
 #### Consequences
 * **Positive**:
   * Trivial horizontal scalability for bottleneck tasks with a single configuration parameter (`workers:`).
-  * Dynamic, automatic load balancing without manual partitioning or routing algorithms.
-  * Unifies 1:N dispatching, N:M processing, and N:1 aggregation under a single consistent abstraction.
+  * Backpressure-aware round-robin dispatch without manual partitioning or routing algorithms.
+  * Unifies `1:N` dispatching, `N:M` processing, and `N:1` aggregation under a single consistent abstraction.
 * **Negative / Trade-offs**:
-  * Processing order across parallel workers is non-deterministic (inherent to concurrent queue consumption).
-  * Additional thread/process resources are allocated per worker.
+  * Item count equality, worker affinity, and processing completion order across parallel workers are not guaranteed.
+  * Additional thread resources are allocated per worker.
 
 ---
 

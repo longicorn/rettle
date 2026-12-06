@@ -5,15 +5,15 @@
 ## 1. Overview & Objectives
 
 ### 1.1 Overview
-The Logger subsystem provides unified, configurable, and thread-safe logging for the Rettle ETL framework. It establishes a standard logging abstraction that integrates seamlessly with Ruby's standard `Logger` as well as application-level loggers (such as `Rails.logger`), replacing ad-hoc stdout/stderr outputs (`puts`, `p`) with structured, contextualized, and worker-aware logging.
+The Logger subsystem provides unified, configurable, and thread-safe logging for the Rettle ETL framework. It establishes a standard logging abstraction that integrates seamlessly with Ruby's standard `Logger` as well as application-level loggers (such as `Rails.logger`), providing structured, contextualized, and worker-aware logging.
 
 ### 1.2 Purpose & Context
 In batch and ETL workflows (e.g., Rails batch infrastructure with ActiveJob / Solid Queue), jobs require observable and controllable logging. With the introduction of declarative DSL definitions (`Rettle.new`), ahead-of-time DAG topology wiring, horizontal concurrency via task worker pools (`workers: N`), and transparent message wrapping (`Rettle::Message`), logging must provide clear visibility into concurrent task workers, channel progression, and message lineage.
 
 This subsystem accomplishes the following objectives:
-* **Standardized Logging**: Replaces all hardcoded `puts` and `p` calls across Rettle with a configurable logger interface.
+* **Standardized Logging**: Provides a configurable logger interface for all framework diagnostics rather than hardcoded `puts` or `p` calls.
 * **Framework Agnosticism**: Functions out of the box using Ruby's standard `Logger` without adding hard dependencies on Rails, while allowing simple injection of `Rails.logger` or custom logger instances.
-* **Worker-Aware Task Observability**: Automatically tags log entries with task context (`type`, `name`, and `worker_index`) so that concurrent multi-threaded task execution and competing consumer distribution can be traced accurately.
+* **Worker-Aware Task Observability**: Automatically tags log entries with task context (`type`, `name`, and `worker_index`) so that concurrent multi-threaded task execution and worker pool dispatch can be traced accurately.
 * **Task Logging Interface**: Provides `task.logger` without requiring a captured pipeline reference. Ruby permits outer state capture, which authors must manage.
 * **Developer-Friendly API**: Provides both an expressive shorthand (`task.logger("message")`) and standard level-based method access (`task.logger.info("message")`).
 
@@ -23,7 +23,7 @@ This subsystem accomplishes the following objectives:
 
 ### 2.1 Target Users
 * **Ruby & Rails Developers**: Building background jobs and data pipelines that need unified logging matching application standards.
-* **Operations & Reliability Engineers**: Monitoring concurrent batch runs, diagnosing worker pool exceptions, observing competing consumer loads, and streaming structured logs to external aggregators.
+* **Operations & Reliability Engineers**: Monitoring concurrent batch runs, diagnosing worker pool exceptions, observing worker pool loads, and streaming structured logs to external aggregators.
 
 ### 2.2 In Scope
 * **Configuration Layer**:
@@ -114,7 +114,7 @@ end
 #### Context Formatting & Worker Identification
 When called from a task, the logger wrapper automatically prefixes the message with `[Rettle][<type>:<name>#<worker_index>]`:
 * For tasks with `workers: 1` (default), the index may be omitted (`[Rettle][<type>:<name>]`) or displayed as `#0`.
-* For tasks with `workers: N` (`N > 1`), `#<worker_index>` (0 to `N - 1`) is appended to disambiguate concurrent competing consumer workers.
+* For tasks with `workers: N` (`N > 1`), `#<worker_index>` (0 to `N - 1`) is appended to disambiguate concurrent pool workers.
 
 ```text
 I, [2026-11-21T16:30:00.000000 #12345]  INFO -- : [Rettle][extract:source_api] Fetching raw items from upstream API...
@@ -163,5 +163,5 @@ The Rettle pipeline runtime uses the configured logger for framework operational
 * [ ] Multi-worker tasks format prefix with worker index: `[Rettle][<type>:<name>#<worker_index>]`.
 * [ ] `task.logger("msg", level: :warn)` and `task.logger.warn("msg")` output at the appropriate log levels with context.
 * [ ] Uncaught task worker exceptions log with worker context and backtrace.
-* [ ] All framework-level `puts` and `p` calls are eliminated and replaced with logger calls.
+* [ ] All framework-level diagnostics use the configured logger rather than `puts` or `p`.
 * [ ] Multi-threaded concurrent task logging does not interleave corrupted log lines or raise synchronization errors.

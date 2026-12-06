@@ -1,8 +1,5 @@
 # Architecture Decision Records (ADR) - Rettle
 
-> **Worker dispatch update (2026-12-03):** The former shared-channel competing-consumer design described below is superseded. Network maintains a bounded input channel per worker and selects an available channel in round-robin order, skipping full channels; senders wait when all are full. This applies to queue and pipe. Capacity is `queue_size` channel units per worker; with batching, one unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion. Workers drain accepted units before normal EOF; cancellation discards pending work. Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection and broadcast semantics are unchanged.
-
-
 [日本語 (Japanese)](adr.ja.md)
 
 This document records the architectural and design decisions established for the Rettle ETL framework.
@@ -46,30 +43,6 @@ Processing large datasets (ranging from hundreds of megabytes to tens of gigabyt
 
 ---
 
-## ADR-003: Single Input Principle (Disallowing Fan-In / Merging)
-
-### Status
-Superseded by ADR-005
-
-### Context
-In data pipeline design, directed acyclic graphs (DAGs) can theoretically support both branching (one-to-many fan-out) and merging (many-to-one fan-in). However, supporting multi-input merges introduces severe complexity in termination synchronization (knowing when *all* upstream producers have completed), deadlock resolution, and buffering multiple upstream channels.
-
-### Decision
-* Enforce the **Single Input Principle**: each task (especially `Loader`) accepts data from exactly one upstream task.
-* **Supported Flow Patterns**:
-  * Linear: `Extractor -> Transformer -> Loader` (or `Extractor -> Loader`)
-  * Chaining: `Extractor -> Transformer 1 -> Transformer 2 -> Loader`
-  * Fan-Out / Branching: `Extractor -> Transformer 1` and `Extractor -> Transformer 2`
-* **Prohibited Flow Patterns**:
-  * Fan-In / Merging: `(Transformer 1, Transformer 2) -> Loader` is explicitly disallowed.
-* If multiple branches need to be loaded, each branch must connect to its own dedicated `Loader`.
-
-### Consequences
-* **Positive**: Pipeline lifecycle, termination detection, and resource cleanup remain predictable, robust, and mathematically simple.
-* **Negative**: Workflows requiring join/merge operations across parallel streams must perform the merge inside a single transformer or coordinate across distinct pipelines.
-
----
-
 ## ADR-004: Ruby Native Stack, Testing Policy, and Engineering Conventions
 
 ### Status
@@ -101,10 +74,10 @@ To maintain Rettle as a lightweight, embeddable personal framework suitable for 
 ## ADR-005: Ahead-of-Time DAG Topology & Multiplexing (Fan-In and Fan-Out Routing)
 
 ### Status
-Accepted (Supersedes ADR-003)
+Accepted
 
 ### Context
-ETL pipelines often require combining multiple data streams (fan-in / multiplexing) into a single downstream transformation or loading step, as well as branching a single stream into multiple downstream targets (fan-out / routing). Previously, ADR-003 disallowed fan-in due to synchronization and termination complexities. As pipeline requirements evolved, declarative topology declaration and flexible routing became essential.
+ETL pipelines often require combining multiple data streams (fan-in / multiplexing) into a single downstream transformation or loading step, as well as branching a single stream into multiple downstream targets (fan-out / routing). Supporting multi-input merges introduces synchronization and termination complexities, while declarative topology declaration and flexible routing are essential for real-world pipelines.
 
 ### Decision
 * **Ahead-of-Time DAG Resolution**:
@@ -133,7 +106,7 @@ Accepted
 > Detailed architectural decisions for message encapsulation, multi-hop lineage, and collision resolution are consolidated in [Message Subsystem ADR (`docs/message/adr.md`)](message/adr.md).
 
 ### Context
-In earlier designs, task execution logic was coupled with pipeline wiring. Tasks accessed outer `etl` instances or called inline connection methods, leading to fragile scoping, difficult testing, and maintenance hurdles. Additionally, tasks had no uniform way to determine the provenance (source task) of incoming data items without manual or invasive payload wrapping.
+Coupling task execution logic with pipeline wiring—such as accessing outer `etl` instances or calling inline connection methods—leads to fragile scoping, difficult testing, and maintenance hurdles. Additionally, tasks need a uniform way to determine the provenance (source task) of incoming data items without manual or invasive payload wrapping.
 
 ### Decision
 1. **Declarative Pipeline DSL**:
@@ -153,7 +126,7 @@ In earlier designs, task execution logic was coupled with pipeline wiring. Tasks
 
 ---
 
-## ADR-007: Task Worker Pools & Automatic Load Balancing (Competing Consumers)
+## ADR-007: Task Worker Pools & Per-Worker Round-Robin Dispatch
 
 ### Status
 Accepted
@@ -164,19 +137,20 @@ In data-intensive pipelines, execution bottlenecks frequently arise in specific 
 ### Decision
 * **Task Worker Pools via `workers:`**:
   * Allow tasks to specify worker concurrency on their definition: `etl.task :transform, 'parse_data', workers: 10 do |task| ... end` (default is `workers: 1`, with support for `workers: :cpu` using available CPU cores).
-  * The engine instantiates N concurrent worker threads (or processes) executing the exact same task block.
-* **Competing Consumers Architecture (Automatic Load Balancing & Aggregation)**:
-  * Each task possesses a shared, synchronized input communication channel (`SizedQueue` or multiplexed pipe).
-  * **1:N Distribution (Dispatching)**: When a single upstream task sends data via `task.send(item)`, it deposits into the downstream task's input channel. The N downstream workers pull items on demand (work-stealing), naturally balancing the workload regardless of variances in individual item processing time.
-  * **N:M Processing**: N upstream workers write concurrently to the downstream task's input channel; M downstream workers consume from it.
-  * **N:1 Aggregation**: N upstream workers send data to a single downstream loader (`workers: 1`). All items are seamlessly aggregated into the single loader channel.
+  * The engine instantiates N concurrent worker threads executing the exact same task block.
+* **Per-Worker Bounded Channels & Round-Robin Dispatch**:
+  * Network maintains a bounded input channel (`queue` or `pipe`) per worker, with capacity `queue_size` channel units per worker.
+  * When dispatching, Network selects an available worker channel in round-robin order, skipping full channels; senders wait when all channels are full (backpressure).
+  * With batching, one channel unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion.
+  * **1:N, N:M, and N:1 Topologies**: Senders distribute units across N downstream worker channels (`1:N`, `N:M`), or aggregate outputs from N upstream workers into a single downstream worker channel (`N:1`, `workers: 1`).
+  * Selection does not guarantee equal item counts, worker affinity, or processing completion order.
 * **Transparent Routing**:
-  * Senders remain completely oblivious to downstream worker counts, calling simply `task.send(data)`.
+  * Senders remain completely oblivious to downstream worker counts, calling simply `task.send(data)`. Task target selection (`to:`) and broadcast semantics remain unchanged.
   * Receivers iterate over `task.each_recv do |data|` without awareness of upstream worker counts.
-* **Worker EOF Synchronization**:
+* **Worker EOF Synchronization & Cancellation**:
   * For a task with N upstream workers, the engine transmits an EOF signal downstream only after all N workers have finished execution.
-  * When downstream workers receive EOF and exhaust buffered items, all M workers exit their receive loops and terminate gracefully.
+  * Workers drain accepted units before normal EOF; cancellation discards pending work.
 
 ### Consequences
-* **Positive**: Trivial horizontal scaling for bottleneck stages without modifying task logic; optimal dynamic load balancing without manual partitioning code; seamless integration with DAG topology for 1:N, N:M, and N:1 patterns.
-* **Negative**: Record ordering is nondeterministic across concurrent workers.
+* **Positive**: Trivial horizontal scaling for bottleneck stages without modifying task logic; automatic backpressure-aware distribution without manual partitioning code; seamless integration with DAG topology for 1:N, N:M, and N:1 patterns.
+* **Negative**: Record ordering, equal item counts, and worker affinity are not guaranteed across concurrent workers.

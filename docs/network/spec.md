@@ -1,27 +1,17 @@
 # Technical Specification - Rettle Network Subsystem
 
-> **Worker dispatch update (2026-12-03):** The former shared-channel competing-consumer design described below is superseded. Network maintains a bounded input channel per worker and selects an available channel in round-robin order, skipping full channels; senders wait when all are full. This applies to queue and pipe. Capacity is `queue_size` channel units per worker; with batching, one unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion. Workers drain accepted units before normal EOF; cancellation discards pending work. Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection and broadcast semantics are unchanged.
-
-
 [日本語 (Japanese)](spec.ja.md) | [PRD](prd.md) | [ADR](adr.md)
 
-* **Status**: Active (binary framing, JSON and batching implemented)
-* **Last Updated**: 2026-12-01
+* **Status**: Active
 * **Scope**: `Rettle::Network` (`lib/rettle/network.rb`) and task-boundary transport contracts (`Task#send`, `Task#each_recv`)
 
-This specification bridges the architectural decisions in [ADR](adr.md) and the implementation. It defines the concrete transport behavior, serialization contracts, wire protocols, batching rules, and error semantics for the Rettle Network subsystem.
+This specification bridges the architectural decisions in [ADR](adr.md) and the implementation. It defines the concrete transport behavior, serialization contracts, wire protocols, batching rules, worker dispatch, and error semantics for the Rettle Network subsystem.
 
 ---
 
-## Implementation update
+## 1. Runtime Defaults & Overview
 
-`Pipeline#run(serializer: :marshal, batch_size: 1)` preserves the default behavior. Set `serializer: :json` and/or `batch_size: N` to opt in. JSON uses Ruby JSON conversion for payload and metadata, so types and hash keys may change. Provenance and timestamps are preserved. Each producer buffers independently per target; successful completion flushes remaining items. With the serializing options, snapshotting still occurs at each send, so batching reduces channel operations but does not eliminate per-item snapshot serialization. Pipe channels now use the binary framing described in section 4.2; section 4.1 is historical. MessagePack is not implemented.
-
-## 1. Status Conventions
-
-Each section distinguishes between:
-* **Baseline**: Historical behavior before the optimization.
-* **Target**: Optimization design; see the implementation update above for current availability.
+`Pipeline#run(serializer: :marshal, batch_size: 1)` is the default configuration. Opt in with `serializer: :json` and/or `batch_size: N`. JSON uses Ruby JSON conversion for payload and metadata, so types and hash keys may change, while provenance and timestamps are preserved. Each producer buffers independently per target; successful completion flushes remaining items. With `batch_serialization: false` (default), snapshotting occurs at each send, so batching reduces channel operations without eliminating per-item snapshot serialization. MessagePack is not implemented.
 
 ---
 
@@ -52,7 +42,7 @@ For example, `{ name: :alice }` is received as `{ "name" => "alice" }` with JSON
 
 ## 3. Transport Specifications
 
-### 3.1 Queue Transport (`type: :queue`) — Baseline
+### 3.1 Queue Transport (`type: :queue`)
 * **Primitive**: `Thread::SizedQueue.new(queue_size)` (default `QUEUE_SIZE = 256`).
 * **Write (`write(data)`)**:
   * Rejects `nil` (`ArgumentError`).
@@ -64,7 +54,7 @@ For example, `{ name: :alice }` is received as `{ "name" => "alice" }` with JSON
   * `close`: Calls `@channel.close` (allows buffered items to drain before returning `nil`).
   * `close_reader`: Sets `@cancelled = true`, calls `@channel.close` and `@channel.clear` to unblock readers immediately and discard buffered items.
 
-### 3.2 Pipe Transport (`type: :pipe`) — Baseline
+### 3.2 Pipe Transport (`type: :pipe`)
 * **Primitive**: `IO.pipe` (`@channel[0]` read fd, `@channel[1]` write fd).
 * **Concurrency**:
   * `read` is synchronized with `@read_lock` (`Mutex`).
@@ -74,45 +64,35 @@ For example, `{ name: :alice }` is received as `{ "name" => "alice" }` with JSON
   * `close`: Closes `@channel[1]` (write fd) unless already closed.
   * `close_reader`: Sets `@cancelled = true` and closes `@channel[0]` (read fd) unless already closed.
 
+### 3.3 Worker Channel Dispatch & Lifecycle
+* **Per-Worker Bounded Input Channels**: Network maintains a bounded input channel per worker for both `:queue` and `:pipe`, with a capacity of `queue_size` channel units per worker. With batching, one unit is a batch.
+* **Round-Robin Available-Channel Selection**: Dispatch selects an available worker channel in round-robin order, skipping full channels. Senders wait when all channels are full (backpressure). With batching, dispatch selects a worker per batch, and a producer's partial batch is flushed on successful completion.
+* **Completion & Cancellation**: Workers drain accepted units before normal EOF; cancellation discards pending work.
+* **Non-Guarantees**: Dispatch selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection (`to:`) and broadcast semantics apply at the task level.
+
 ---
 
 ## 4. Wire Protocol & Framing (`:pipe`)
 
-### 4.1 Baseline: Length-Prefixed Hex-Encoded Marshal Framing
-Historical format, superseded by section 4.2:
-
-1. **Write Sequence**:
-   * Serialize payload: `mdata = Marshal.dump(data).unpack("h*")[0]`
-   * Write ASCII byte-length header followed by newline: `<mdata.size>\n`, flush write fd.
-   * Write hex payload `mdata`, flush write fd.
-2. **Read Sequence**:
-   * Read header line via `fd.gets`. If `nil` (EOF): raise `CancelledError` if `@cancelled`, otherwise close read fd and return `nil`.
-   * Validate header matches `/\A[0-9]+\n\z/`; otherwise raise `ProtocolError`.
-   * Read exact `size` bytes via `fd.read(size)`. If `nil` or `payload.bytesize != size`, raise `ProtocolError`.
-   * Validate hex payload matches `/\A(?:[0-9a-f]{2})+\z/`; otherwise raise `ProtocolError`.
-   * Deserialize via `Marshal.load([payload].pack("h*"))`; rescue `StandardError` and raise `ProtocolError`.
-3. **Protocol Error Handling**:
-   * On `ProtocolError`, `close_reader` is invoked immediately before re-raising.
-
-### 4.2 Target: Binary Length-Prefixed Framing
-Implemented on `:pipe`:
+Pipe channels use binary length-prefixed framing:
 
 1. **Wire Format**:
-   * Replace ASCII decimal header + hex encoding with a fixed-width unsigned big-endian binary length prefix (e.g., 4-byte `uint32` via `[bytes.bytesize].pack("N")`) followed directly by the raw serialized bytes.
-   * Eliminates `unpack("h*")` / `pack("h*")` CPU overhead and halves wire payload size.
+   * A fixed-width 4-byte unsigned big-endian binary length prefix (`[bytes.bytesize].pack("N")`, `uint32`) followed directly by the raw serialized bytes.
 2. **Read Sequence**:
    * Read exact 4-byte length header via `fd.read(4)`. On `nil` (EOF at frame boundary), handle normal EOF or `CancelledError`. On partial header (`bytesize < 4`), raise `ProtocolError`.
    * Unpack length `size = header.unpack1("N")`, then read exact `size` bytes via `fd.read(size)`.
    * Deserialize the outer channel unit using Marshal; raise `ProtocolError` on a truncated payload or deserialization failure. Pipeline snapshot bytes inside the unit are decoded using the selected message serializer.
+3. **Protocol Error Handling**:
+   * On `ProtocolError`, `close_reader` is invoked immediately before re-raising.
 
 ---
 
-## 5. Batching & Flush Contract — Target
+## 5. Batching & Flush Contract
 
-Agreed optimization to amortize per-item serialization and channel synchronization overhead while preserving the `Task#send` / `Task#each_recv` 1-item-at-a-time API:
+Batching amortizes per-item serialization and channel synchronization overhead while preserving the `Task#send` / `Task#each_recv` 1-item-at-a-time API:
 
 1. **Opt-In Configuration**:
-   * Default behavior remains unbatched (`batch_size = 1` or disabled) to preserve synchronous behavior and existing test expectations.
+   * Default behavior is unbatched (`batch_size = 1`).
    * Users opt in by specifying `batch_size: N` (`N > 1`) on pipeline execution.
 2. **Buffering & Serialization**:
    * Outbound items are buffered per producer / target channel up to `batch_size`.
@@ -146,7 +126,7 @@ When a worker returns, Network removes its input from dispatch. If a channel uni
 
 ---
 
-## 6. Error Taxonomy — Baseline
+## 6. Error Taxonomy
 
 * `ArgumentError`: Raised when `nil` is passed to `write` (`nil` is reserved for EOF) or an unsupported `type:` is passed to `Network.new`.
 * `Rettle::Network::ClosedChannelError` (`< Rettle::Error`): Raised on `write` when the writer or reader end is closed (`Errno::EPIPE`, `IOError`, `ClosedQueueError`).
