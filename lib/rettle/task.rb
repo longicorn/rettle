@@ -16,6 +16,7 @@ class Rettle
     def initialize(type:, name:, params: {}, network: :queue, watchdog_fd:, on_failure: nil, logger: nil, report_dispatch: nil, execution_id: nil, worker_index: nil, pipeline: false)
       logger ||= Rettle.respond_to?(:default_logger) ? Rettle.default_logger : Logger.new($stdout, level: Logger::INFO)
       @logger_proxy = TaskLoggerProxy.new(logger, type: type, name: name, worker_index: worker_index)
+      @worker_index = worker_index
       @report_dispatch, @execution_id = report_dispatch, execution_id
       @metrics = {}
       @runtime_metrics = {}
@@ -34,7 +35,7 @@ class Rettle
       class_name = Object.const_get("::Rettle::TaskCommon")
       extend class_name
     end
-    attr_reader :name, :network, :error, :params
+    attr_reader :name, :network, :error, :params, :worker_index
     attr_accessor :proc
     def metrics
       @metrics.merge(@runtime_metrics)
@@ -112,22 +113,30 @@ class Rettle
     end
 
     def flush_pipeline
-      @outbound_batches.each do |target, batch|
+      @outbound_batches.each do |(target, worker), batch|
         next if batch.empty?
-        flush_pipeline_target(target, batch)
+        flush_pipeline_target(target, worker, batch)
       end
     end
 
-    def flush_pipeline_target(target, batch)
+    def flush_pipeline_target(target, worker, batch)
       payload = @batch_serialization ? @pipeline_codec.dump(batch) : batch.dup
-      @pipeline_outputs.fetch(target).push(payload)
+      @pipeline_outputs.fetch(target).push(payload, worker: worker)
       batch.clear
     end
 
-    def send(data, to: nil, origin: nil, metadata: nil)
+    def send(data, to: nil, origin: nil, metadata: nil, worker: nil)
       if @pipeline_outputs
         targets = to ? [to.to_s] : @pipeline_outputs.keys
         targets.each { |target| raise ArgumentError, "unknown target: #{target}" unless @pipeline_outputs.key?(target) }
+        if worker == :same
+          raise ArgumentError, "worker index is unavailable" if @worker_index.nil?
+          worker = @worker_index
+        end
+        unless worker.nil? || (worker.is_a?(Integer) && worker >= 0)
+          raise ArgumentError, "invalid worker index: #{worker.inspect}"
+        end
+        targets.each { |target| @pipeline_outputs.fetch(target).validate_worker(worker) }
         message = if data.is_a?(Rettle::Message)
           Rettle::Message.new(data.raw, from: @name, origin: origin || data.origin,
                               hops: data.hops + [@name.to_s], timestamp: data.timestamp,
@@ -136,17 +145,17 @@ class Rettle
           Rettle::Message.new(data, from: @name, origin: origin, metadata: metadata)
         end
         if @legacy_transport && @pipeline_transport == :pipe && targets.size == 1
-          @pipeline_outputs.fetch(targets.first).push(message)
+          @pipeline_outputs.fetch(targets.first).push(message, worker: worker)
         elsif @legacy_transport && !targets.empty?
           snapshot = Marshal.dump(message)
-          targets.each { |target| @pipeline_outputs.fetch(target).push(Marshal.load(snapshot)) }
+          targets.each { |target| @pipeline_outputs.fetch(target).push(Marshal.load(snapshot), worker: worker) }
         elsif !targets.empty?
           snapshot = @batch_serialization ? message : @pipeline_codec.dump([message])
           targets.each do |target|
-            batch = @outbound_batches[target]
+            batch = @outbound_batches[[target, worker]]
             batch << snapshot
             if batch.size >= @batch_size
-              flush_pipeline_target(target, batch)
+              flush_pipeline_target(target, worker, batch)
             end
           end
         end

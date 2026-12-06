@@ -1,5 +1,8 @@
 # Technical Specification - Rettle Network Subsystem
 
+> **Worker dispatch update (2026-12-03):** The former shared-channel competing-consumer design described below is superseded. Network maintains a bounded input channel per worker and selects an available channel in round-robin order, skipping full channels; senders wait when all are full. This applies to queue and pipe. Capacity is `queue_size` channel units per worker; with batching, one unit is a batch, and dispatch selects a worker per batch. A producer's partial batch is flushed on successful completion. Workers drain accepted units before normal EOF; cancellation discards pending work. Selection does not guarantee equal item counts, worker affinity, or processing completion order. Task target selection and broadcast semantics are unchanged.
+
+
 [日本語 (Japanese)](spec.ja.md) | [PRD](prd.md) | [ADR](adr.md)
 
 * **Status**: Active (binary framing, JSON and batching implemented)
@@ -119,7 +122,7 @@ Agreed optimization to amortize per-item serialization and channel synchronizati
    * **Normal Completion**: Any remaining buffered items (< `batch_size`) must be flushed before the producer releases its reference count and triggers channel `close`.
    * **Error / Abort**: On unhandled task exceptions, buffered items are discarded and `close_reader` cancels downstream consumers immediately.
    * **Fan-Out Independence**: Per-target buffers must remain isolated so targeted `task.send(data, to: ...)` routes only to the intended target.
-   * **Backpressure Semantics**: On `:queue`, `queue_size` bounds the number of queued *batches* (effective in-flight items scale with `queue_size * batch_size`), which must be accounted for in memory budgeting.
+   * **Backpressure Semantics**: On `:queue`, `queue_size` bounds the number of queued *batches per worker* (effective queued items scale with `queue_size * batch_size * workers`), which must be accounted for in memory budgeting.
 
 ---
 
@@ -128,6 +131,18 @@ Agreed optimization to amortize per-item serialization and channel synchronizati
 `pipeline.run(batch_size: 100, batch_serialization: true, serializer: :marshal)` buffers messages per producer and target, serializes each full batch once, and decodes it once on receipt. `each_recv` still yields individual messages. A partial batch is serialized when its producer completes successfully. The default `batch_serialization: false` keeps send-time snapshots for Marshal and JSON.
 
 With this option, a send buffers references until serialization; it does not snapshot at `send`. The caller must keep the payload and nested metadata unchanged until all relevant target batches have been serialized. There is no public per-batch flush acknowledgement, so keeping them unchanged until the producer finishes is the safe rule. Mutating them concurrently with serialization is unsafe. Marshal can preserve shared references within one batch: sending the same mutable object more than once may make the received items share it. Serialized fan-out batches are decoded independently. With `serializer: :none`, references remain shared after delivery as well; batching does not provide isolation. Pipe and queue support the serializing modes; `:none` remains queue-only.
+
+---
+
+### Explicit worker selection
+
+A pipeline task can send to a specific zero-based worker with `task.send(data, to: :save, worker: 0)`. `worker: :same` selects the sender's `task.worker_index`. With `to:` omitted, the selected index applies to every declared target. Each target must have that index; invalid indexes raise `ArgumentError` before sending. A selected worker that has exited raises `ClosedChannelError`; a full selected worker waits for capacity without rerouting. Explicit selection does not advance the automatic round-robin cursor. The same index refers to a worker of each target task, not a pipeline-wide worker.
+
+Batch buffers are separate for each producer, target and worker selection, including the automatic selection. A full or final partial batch is delivered to its selected worker; automatic batches are dispatched at flush. Separate buffers may flush in a different order from calls to `send`.
+
+### Worker retirement
+
+When a worker returns, Network removes its input from dispatch. If a channel unit remains assigned to that worker, the pipeline raises `ClosedChannelError` rather than silently discarding it. A unit already read by the worker, including any remaining items of a batch, is the worker's responsibility. If no workers remain, further sends fail. Cancellation wakes senders waiting for capacity.
 
 ---
 

@@ -9,6 +9,100 @@ class Rettle
     ClosedChannelError = Class.new(Rettle::Error)
     CancelledError = Class.new(Rettle::Error)
 
+    # A task input with one channel per worker and transport-independent admission.
+    class WorkerPool
+      def initialize(type:, queue_size:, workers:)
+        @channels = Array.new(workers) { Network.new(type: type, queue_size: queue_size) }
+        @limit = queue_size
+        @pending = Array.new(workers, 0)
+        @active = Array.new(workers, true)
+        @next = 0
+        @mutex = Mutex.new
+        @available = ConditionVariable.new
+        @closed = false
+        @cancelled = false
+      end
+
+      def validate_worker(index)
+        return if index.nil?
+        raise ArgumentError, "invalid worker index: #{index.inspect}" unless index.is_a?(Integer) && index >= 0 && index < @channels.size
+      end
+
+      def push(data, worker: nil)
+        raise ArgumentError, "nil is reserved for end of stream" if data.nil?
+        validate_worker(worker)
+        index = @mutex.synchronize do
+          loop do
+            raise ClosedChannelError, "channel closed" if @closed || @cancelled || @active.none?
+            raise ClosedChannelError, "worker is no longer available" if worker && !@active[worker]
+            candidates = worker.nil? ? @channels.size.times.map { |offset| (@next + offset) % @channels.size } : [worker]
+            selected = candidates.find { |i| @active[i] && @pending[i] < @limit }
+            if selected
+              @pending[selected] += 1
+              @next = (selected + 1) % @channels.size if worker.nil?
+              break selected
+            end
+            @available.wait(@mutex)
+          end
+        end
+        begin
+          @channels[index].push(data)
+        rescue Exception
+          release(index)
+          raise
+        end
+      end
+
+      def reader(index)
+        Reader.new(self, index)
+      end
+
+      def read(index)
+        value = @channels.fetch(index).pop
+        release(index) unless value.nil?
+        value
+      end
+
+      def retire(index)
+        @mutex.synchronize do
+          @active[index] = false
+          @available.broadcast
+          raise ClosedChannelError, "worker exited with pending messages" if @pending[index].positive?
+        end
+      end
+
+      def release(index)
+        @mutex.synchronize do
+          @pending[index] -= 1
+          @available.broadcast
+        end
+      end
+
+      def close
+        @mutex.synchronize { @closed = true; @available.broadcast }
+        @channels.each(&:close)
+      end
+
+      def close_reader
+        @mutex.synchronize { @cancelled = true; @available.broadcast }
+        @channels.each(&:close_reader)
+      end
+
+      class Reader
+        def initialize(pool, index)
+          @pool, @index = pool, index
+        end
+
+        def pop
+          @pool.read(@index)
+        end
+
+        def retire
+          @pool.retire(@index)
+        end
+      end
+    end
+
     def initialize(type: :queue, queue_size: QUEUE_SIZE)
       @type = type
       @queue_size = queue_size

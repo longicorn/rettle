@@ -82,7 +82,7 @@ class Rettle
       channels = {}
       @definitions.each do |definition|
         log.call(:debug) { "[Rettle] Wiring #{definition.name} to #{definition.targets.join(', ')} using #{network}" }
-        channels[definition.name] = Network.new(type: network, queue_size: queue_size)
+        channels[definition.name] = Network::WorkerPool.new(type: network, queue_size: queue_size, workers: definition.workers)
       end
       incoming = @definitions.to_h { |d| [d.name, 0] }
       @definitions.each { |d| d.targets.uniq.each { |t| incoming[t] += d.workers } }
@@ -105,7 +105,8 @@ class Rettle
           log.call(:debug) { "[Rettle] Starting worker ##{index} for #{definition.type}:#{definition.name}" }
           worker = Task.new(type: definition.type, name: definition.name, params: definition.params,
                             watchdog_fd: nil, logger: logger, network: :queue, worker_index: index, pipeline: true)
-          worker.configure_pipeline(channels[definition.name], definition.targets.to_h { |name| [name, channels[name]] }, transport: network, serializer: serializer, batch_size: batch_size, batch_serialization: batch_serialization, emit: ->(data) { emitted_lock.synchronize { emitted.fetch(definition.name) << data } })
+          input = channels[definition.name].reader(index)
+          worker.configure_pipeline(input, definition.targets.to_h { |name| [name, channels[name]] }, transport: network, serializer: serializer, batch_size: batch_size, batch_serialization: batch_serialization, emit: ->(data) { emitted_lock.synchronize { emitted.fetch(definition.name) << data } })
           threads << Thread.new do
             begin
             ready << true
@@ -118,6 +119,7 @@ class Rettle
               gate.pop
               definition.block&.call(worker)
               worker.flush_pipeline
+              input.retire
               status = :success
             rescue Exception => e
               status, error = :failed, e
